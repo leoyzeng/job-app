@@ -214,6 +214,13 @@ def _years_required(text: str) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
+def _fake_send_resume(resumes: list, body: str) -> dict:
+    from ..apply.pick import demo_pick
+
+    picked = demo_pick({"job": {"title": "", "posting": body}, "resumes": resumes})
+    return {"id": picked["resume_id"], "why": picked["why"]}
+
+
 def fake_verdicts(request: dict) -> dict:
     results = []
     for posting in request.get("postings", []):
@@ -256,6 +263,7 @@ def fake_verdicts(request: dict) -> dict:
             "resume": {"level": level, "skills": skills,
                        "similar_experience": (f"Like your {first_job.get('title', '')} role at {first_job.get('employer', '')}."
                                               if level != "none" and first_job else "")},
+            "send_resume": _fake_send_resume(request.get("resumes_to_send") or [], body),
             "concerns": [], "summary": f"Sample summary: {first[:200]}", "closed": False, "scam_signs": [],
         })
     return {"results": results}

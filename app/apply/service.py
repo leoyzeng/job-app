@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from ..core.events import EventBus
 from ..core.lifecycle import NotAllowed
@@ -31,13 +32,16 @@ from ..forms.certain import certain_values
 from ..forms.model import Reading, is_empty
 from ..forms.watch import FormWatcher
 from ..paths import Paths
-from ..profile.resume import current_resume
+from ..profile import send
 from ..search.text import clip, looks_closed
 from .agent import RunLeg
 from .answers import AnswerStore
 from .questions import SENSITIVE_TOPICS
 from .record import ApplicationRecord
-from .tools import Leg, LegContext, build_brief
+from . import entries
+from .choose import AlternateStore, topic_of
+from .review import Change, ChangeReviewer, Verdict, single
+from .tools import Leg, LegContext, build_brief, make_choose, note_picks
 
 log = logging.getLogger("jobapp.apply")
 
@@ -93,7 +97,7 @@ def overlaps(before: Optional[Reading], after: Optional[Reading]) -> bool:
 
 class ApplicationService:
     def __init__(self, paths: Paths, store: TrackerStore, bus: EventBus, browsers, profile, run_leg: RunLeg,
-                 writer=None, usage=None, matcher=None):
+                 writer=None, usage=None, matcher=None, chooser=None, reviewer=None):
         self.paths = paths
         self.store = store
         self.bus = bus
@@ -103,6 +107,8 @@ class ApplicationService:
         self.writer = writer
         self.usage = usage                  # checks the daily usage cap, if given
         self.matcher = matcher              # recognises questions by meaning (Settings), if given
+        self.chooser = chooser              # learned alternatives and closest matches (choose.py), if given
+        self.reviewer = reviewer or ChangeReviewer(paths, None)   # what your changes mean (review.py)
         self.answers = AnswerStore(paths.answers)
         self.sessions: dict[str, Session] = {}
         self.tasks: dict[str, asyncio.Task] = {}
@@ -176,9 +182,17 @@ class ApplicationService:
 
     # --- your buttons ---------------------------------------------------------------------------
 
+    def resume_for(self, job: Job) -> Optional[send.Chosen]:
+        """The resume to attach for this job, as chosen so far (see app/profile/send.py). None: ask the user."""
+        resumes = send.load(self.paths.profile)
+        return send.choose_now(self.paths.profile, job, resumes) or send.fallback_choice(self.paths.profile, resumes)
+
     def prepare(self, job_id: str) -> Job:
         """Start (or restart, after an error) an application. Raises ApplicationRefused, KeyError, NotAllowed."""
         self._check_ready()
+        if send.load(self.paths.profile) and self.resume_for(self.store.get(job_id)) is None:
+            raise ApplicationRefused("Choose which of your resumes to send with this application first, "
+                                     "in the job's details under \"Will send\".")
         job = self.store.move(job_id, "prepare", by="user", detail=StatusDetail(message="Starting."))
         self.queue.append(job_id)
         self._pump()
@@ -372,9 +386,9 @@ class ApplicationService:
                 continue
             if f.kind == "file":
                 if item.source == "resume":
-                    resume = current_resume(self.paths.profile)
-                    if resume is not None:
-                        values[f.key] = str(resume)
+                    chosen = self.resume_for(self.store.get(session.job_id))
+                    if chosen is not None:
+                        values[f.key] = str(chosen.path)
                 elif item.source == "ai_draft" and (record.drafts / "cover_letter.docx").exists():
                     values[f.key] = str(record.drafts / "cover_letter.docx")
                 continue
@@ -389,6 +403,20 @@ class ApplicationService:
             return await page.evaluate("() => (document.body ? document.body.innerText : '').slice(0, 4000)")
         except Exception:  # noqa: BLE001
             return ""
+
+    def _resume_path(self, job: Job) -> Optional[Path]:
+        chosen = self.resume_for(self.store.get(job.id))
+        return chosen.path if chosen is not None else None
+
+    def _note_resume_sent(self, job_id: str, file_name: str) -> None:
+        """Remember which file went with this application; it stays after "Mark as applied"."""
+        try:
+            job = self.store.get(job_id)
+        except KeyError:
+            return
+        if job.application.resume_sent != file_name:
+            job.application.resume_sent = file_name
+            self.store.update(job)
 
     async def _first_steps(self, job: Job, session: Session, profile) -> None:
         """The certain parts, done by plain code before the agent's first leg (PLAN.md 8.1)."""
@@ -413,7 +441,8 @@ class ApplicationService:
         if blockers(reading):
             record.save()
             return
-        resume = current_resume(self.paths.profile)
+        chosen = self.resume_for(job)
+        resume = chosen.path if chosen is not None else None
         planned, _kept = certain_values(reading, profile.facts, resume)
         uploads = [p for p in planned if p.source == "resume"]
         if uploads:
@@ -432,29 +461,60 @@ class ApplicationService:
                     record.upsert(f.key, label=f.label, kind=f.kind, category=f.category, options=f.options,
                                   required=f.required, value=f.value, source="site_prefill", filled_by="site")
                     prefilled += 1
-            record.log("Attached your resume" + (f"; the site filled {prefilled} field(s) from it." if prefilled else "."))
+            sent = f"Attached {chosen.label} ({resume.name})" if chosen is not None else "Attached your resume"
+            if chosen is not None and chosen.reason and chosen.by != "master":
+                sent += f". Why this one: {chosen.reason.rstrip('.')}"
+            record.log(sent + (f"; the site filled {prefilled} field(s) from it." if prefilled else "."))
+            self._note_resume_sent(job.id, resume.name)
             planned, _kept = certain_values(reading, profile.facts, resume)
         typed = [p for p in planned if p.source != "resume"]
+        for p in typed:
+            # A correction you made to this question before beats the profile's value.
+            f = reading.field(p.key)
+            override = next((c for c in self.answers.candidates(p.label, f.kind if f else "text", company=job.company,
+                                                                section=f.section if f else "")
+                             if c.match == "exact" and c.answer.source == "user_correction"), None)
+            if override is not None:
+                p.value, p.source = override.answer.answer, "saved_answer"
         if typed:
-            results = await fill(page, {p.key: p.value for p in typed})
+            settings = load_settings(self.paths.settings)
+            picks: dict[str, list] = {}
+            choose = make_choose(self.chooser, settings.autonomy, job, set(), picks)
+            results = await fill(page, {p.key: p.value for p in typed}, choose=choose)
+            note_picks(record, picks, {p.key: p.label for p in typed})
             for p, r in zip(typed, results):
                 f = reading.field(p.key)
                 record.upsert(p.key, label=p.label, kind=f.kind if f else "", category=f.category if f else "",
                               required=bool(f and f.required), value=r.now if r.status == "ok" else p.value,
-                              source="profile", filled_by="code", verified=r.status == "ok")
+                              source=p.source, filled_by="code", verified=r.status == "ok", wanted=p.value,
+                              pick=(picks.get(p.key) or [None])[-1])
             ok = sum(1 for r in results if r.status == "ok")
             record.log(f"Filled {ok} field(s) from your profile.")
         record.save()
+
+    def _requirements(self) -> dict:
+        """Your requirements as the app read them, for answers that follow from them (Higher autonomy)."""
+        try:
+            saved = self.profile.load_reading()
+        except Exception:  # noqa: BLE001 - the agent works without them
+            return {}
+        if saved is None:
+            return {}
+        r = saved.reading
+        out = {"must_have": [h.text for h in r.hard], "would_like": [s.text for s in r.soft],
+               "locations": r.locations, "remote_ok": r.remote_ok, "job_types": r.types}
+        return {k: v for k, v in out.items() if v not in ([], None, "")}
 
     async def _agent_leg(self, job: Job, session: Session, settings, profile, reason: str,
                          user_changes: list[dict]) -> tuple[str, str]:
         record = session.record
         record.state.legs += 1
         ctx = LegContext(job=job, page=session.page, record=record, answers=self.answers, settings=settings,
-                         facts=profile.facts, resume=current_resume(self.paths.profile),
+                         facts=profile.facts, resume=self._resume_path(job),
                          profile_folder=self.paths.profile, reason=reason, site_notes=self.paths.data / "site_notes",
-                         writer=self.writer if settings.write_long_answers else None,
+                         writer=self.writer if settings.drafts_answers else None,
                          matcher=self.matcher if settings.match_questions_by_meaning else None,
+                         chooser=self.chooser, requirements=self._requirements(),
                          on_event=lambda text: None)
         leg = Leg(ctx)
         brief = build_brief(ctx, user_changes)
@@ -465,6 +525,9 @@ class ApplicationService:
         result = await self.run_leg(leg, brief)
         record.state.cost_usd = round(record.state.cost_usd + (result.cost_usd or 0.0), 4)
         record.save()
+        sent = next((str(item.value) for item in record.fields if item.source == "resume" and item.value), "")
+        if sent:
+            self._note_resume_sent(job.id, sent)
         if leg.outcome is None:
             if result.error is not None:
                 return "failed", result.error.message + " What was filled is kept."
@@ -579,7 +642,10 @@ class ApplicationService:
             after = record.load_reading("latest.json") if reopened or session.page is None else session.last_same
         if after is None:
             return []
-        out = []
+        out: list[dict] = []
+        reviewed: list[tuple] = []
+        loaded = self.profile.load_profile() if hasattr(self.profile, "load_profile") else None
+        facts = loaded.facts if loaded is not None else None
         for change in changes(before, after):
             f = after.field(change.key)
             if f is None:
@@ -606,16 +672,30 @@ class ApplicationService:
             sensitive = f.category.startswith("sensitive:") or bool(read.get("sensitive"))
             topic = read.get("topic") if read.get("topic") not in (None, "", "other") else (
                 f.category.split(":", 1)[1] if f.category.split(":", 1)[-1] in SENSITIVE_TOPICS else "")
-            answer, what = self.answers.learn(f.label, f.kind, f.options, change.after,
-                                              source="user_correction" if by_app else "user", job_id=job.id,
-                                              sensitive=sensitive, company=job.company, topic=topic,
-                                              place=read.get("place", "") if topic else "")
-            if answer is not None:
-                record.upsert(change.key, answer_id=answer.id)
-            out.append({"label": f.label, "change": change.change,
-                        "value": "(answered)" if sensitive else clip(str(change.after), 200),
-                        "now_saved_as": answer.id if answer else None, "learned": what})
-            record.log(f"You {change.change} '{f.label}'" + (f"; saved to your answers ({what})." if answer else "."))
+            entry = entries.entry_of(f, facts) if facts is not None else None
+            if entry is None and entries.place_of(f.section) is not None:
+                entry = {"kind": "other", "index": 0, "attr": "", "profile": "-", "exists": False}
+            pick = getattr(existing, "pick", None) if existing is not None else None
+            reviewed.append((f, by_app, sensitive, topic, read, Change(
+                key=change.key, label=f.label, section=f.section, kind=f.kind, options=list(f.options[:200]),
+                app_value=existing.value if by_app else None,
+                wanted=getattr(existing, "wanted", None) if existing is not None else None,
+                app_source=existing.source if existing is not None else "",
+                picked=(pick or {}).get("relation", "") if isinstance(pick, dict) else "",
+                user_value=change.after, sensitive=sensitive, entry=entry), change.change))
+        if reviewed:
+            verdicts = await self.reviewer.review([item[-2] for item in reviewed],
+                                                  job={"company": job.company, "title": job.title})
+            site = (urlsplit(session.page.url).hostname or "") if session.page is not None and not \
+                session.page.is_closed() else ""
+            for f, by_app, sensitive, topic, read, c, what_changed in reviewed:
+                verdict = verdicts.get(c.key) or Verdict("answer")
+                learned, words, answer = self._apply_verdict(job, record, f, c, verdict, by_app=by_app, sensitive=sensitive,
+                                                      topic=topic, read=read, site=site)
+                out.append({"label": f.label, "change": what_changed,
+                            "value": "(answered)" if sensitive else clip(str(c.user_value), 200),
+                            "now_saved_as": answer.id if answer else None, "learned": learned})
+                record.log(f"You {what_changed} '{f.label}'" + (f"; {words}." if words else "."))
         for need in list(record.state.needs):
             if need.key:
                 f = after.field(need.key)
@@ -625,6 +705,48 @@ class ApplicationService:
                 record.drop_need(label=need.label)
         record.save()
         return out
+
+    def _apply_verdict(self, job: Job, record: ApplicationRecord, f, c: Change, verdict: Verdict, *, by_app: bool,
+                       sensitive: bool, topic: str, read: dict, site: str) -> tuple[str, str, Any]:
+        """Keep what one reviewed change teaches. Returns (what was learned: created, corrected, alternative,
+        profile, this_job...; the same in words; the saved answer or None)."""
+        kind = verdict.kind
+        chosen = single(c.user_value)
+        if kind == "alternative" and not sensitive and isinstance(chosen, str) and chosen:
+            wanted = c.entry.get("profile") if c.entry else c.wanted
+            if isinstance(wanted, str) and wanted.strip():
+                how = self.chooser_alternates().learn(wanted, chosen, topic=topic_of(f), source="you", site=site)
+                if how == "created":
+                    record.add_review_note(f"Learned: '{chosen}' stands for your '{wanted}' when a list does not "
+                                           "offer it. You can remove this on the Answers screen.")
+                return "alternative", f"learned '{chosen}' as an alternative for '{wanted}'", None
+            kind = "answer"
+        if kind == "entry_fact" and c.entry and c.entry.get("attr") and c.entry.get("exists"):
+            if isinstance(c.user_value, str) and hasattr(self.profile, "fill_entry") and self.profile.fill_entry(
+                    c.entry["kind"], c.entry["index"], c.entry["attr"], c.user_value):
+                record.add_review_note(f"Added '{clip(c.user_value, 80)}' to your profile as the {c.entry['attr']} of "
+                                       f"{c.entry['kind']} entry {c.entry['index'] + 1}, which was missing.")
+                return "profile", "added to your profile, which had nothing there", None
+            return "this_job", "kept for this application", None
+        if kind in ("entry_fact", "this_job") or c.entry is not None:
+            return "this_job", ("kept for this application only"
+                                + (f" ({verdict.why.rstrip('.')})" if verdict.why else "")), None
+        answer, what = self.answers.learn(f.label, f.kind, f.options, c.user_value,
+                                          source="user_correction" if by_app else "user", job_id=job.id,
+                                          sensitive=sensitive, company=job.company, topic=topic,
+                                          place=read.get("place", "") if topic else "", section=f.section)
+        if answer is not None:
+            record.upsert(c.key, answer_id=answer.id)
+        if kind == "profile_fix" and not sensitive:
+            record.add_review_note(f"You changed '{f.label.rstrip(' :?*')}' from '{clip(str(c.app_value), 80)}' to "
+                                   f"'{clip(str(c.user_value), 80)}'. If your profile is wrong there, fix it in Profile; "
+                                   "until then your version is used for this question.")
+        return what, (f"saved to your answers ({what})" if answer else ""), answer
+
+    def chooser_alternates(self) -> AlternateStore:
+        if self.chooser is not None:
+            return self.chooser.alternates
+        return AlternateStore(self.paths.data / "alternates.json")
 
     def _add_wordings(self, record: ApplicationRecord) -> None:
         """You left a "similar question" answer as it was: remember this wording for it."""

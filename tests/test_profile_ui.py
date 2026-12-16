@@ -15,7 +15,7 @@ def test_first_visit_opens_the_profile_screen(open_dashboard):
     assert page.get_attribute(".view-link[data-view=profile]", "aria-current") == "true"
     assert "to do" in page.inner_text(".view-link[data-view=profile]")
     assert [el.inner_text().split("\n")[-1] for el in page.locator(".step-title").all()] == [
-        "Your resume", "About you", "What you are looking for",
+        "Your master resume", "About you", "What you are looking for", "Resumes to send",
     ]
     assert "No resume yet" in page.inner_text(".step[data-step='1']")
     assert page.locator("#btn-search").is_hidden() and page.locator("#btn-add").is_hidden()
@@ -149,3 +149,52 @@ def test_everything_confirmed_shows_all_set(open_dashboard, running):
     assert "All set" in page.inner_text("#profile")
     assert page.input_value("[data-bind='name.full']") == "Sam Rivera"
     assert "Confirmed" in page.inner_text(".reading")
+
+
+def test_resumes_to_send_on_the_profile_screen_and_on_each_job(open_dashboard, running, tmp_path):
+    page = open_dashboard()
+    page.wait_for_selector(".step[data-step='4']")
+    step = page.locator(".step[data-step='4']")
+    assert "your master resume is attached" in step.inner_text()
+
+    software = tmp_path / "Sam_Rivera_Software.pdf"
+    software.write_bytes(make_pdf(RESUME_LINES + ["Software"]))
+    hardware = tmp_path / "Sam_Rivera_Hardware.pdf"
+    hardware.write_bytes(make_pdf(RESUME_LINES + ["Hardware"]))
+    step.locator("input[type=file]").set_input_files(str(software))
+    page.wait_for_selector(".send-resume")
+    step.locator("input[type=file]").first.set_input_files(str(hardware))
+    page.wait_for_function("document.querySelectorAll('.send-resume').length === 2")
+    rows = page.locator(".send-resume")
+    assert "Sam_Rivera_Software.pdf" in rows.nth(0).inner_text()
+    assert rows.nth(0).locator("[data-bind$='.name']").input_value() == "Software"
+    assert "No fallback" in step.inner_text()
+
+    # "Use for" is saved when you leave the box.
+    use = rows.nth(0).locator("[data-bind$='.use_for']")
+    use.fill("software engineering, backend")
+    use.press("Tab")
+    page.wait_for_function("""() => fetch('/api/state').then(r => r.json()).then(s =>
+        s.profile.send_resumes[0].use_for === 'software engineering, backend')""")
+    rows.nth(1).locator("[data-bind$='.use_for']").fill("hardware, PCB design")
+    rows.nth(1).locator("[data-bind$='.use_for']").press("Tab")
+    rows.nth(1).locator("input[type=radio]").check()
+    page.wait_for_function("() => !document.querySelector('.step[data-step=\\'4\\']').innerText.includes('No fallback')")
+
+    # A job shows which one it will send, with a menu to change it.
+    running.add(url="https://jobs.example.com/x/1", title="Backend Software Engineer Intern")
+    running.add(url="https://jobs.example.com/x/2", title="Robotics Intern")
+    page.click(".view-link[data-view=jobs]")
+    page.wait_for_selector(".job .job-send")
+    backend = page.locator(".job", has_text="Backend Software Engineer Intern").locator(".job-send")
+    assert backend.locator("select").evaluate("s => s.selectedOptions[0].textContent") == "Software"
+    assert "The job title matches" in backend.inner_text()
+    robots = page.locator(".job", has_text="Robotics Intern").locator(".job-send")
+    assert robots.locator("select").evaluate("s => s.selectedOptions[0].textContent") == "Hardware"
+    assert "fallback" in robots.inner_text()
+    robots.locator("select").select_option(label="Software")
+    page.wait_for_function("""() => [...document.querySelectorAll('.job')].some(j =>
+        j.innerText.includes('Robotics Intern') && j.innerText.includes('You chose it.'))""")
+    page.locator(".job", has_text="Robotics Intern").get_by_role("button", name="Let Job App choose").click()
+    page.wait_for_function("""() => [...document.querySelectorAll('.job')].some(j =>
+        j.innerText.includes('Robotics Intern') && j.innerText.includes('fallback'))""")

@@ -78,7 +78,7 @@ async def autofill_check(paths: Paths, settings: Settings, headless: bool) -> Re
                              answers=AnswerStore(folder / "answers.json"), settings=settings, facts=facts,
                              resume=resume, profile_folder=profile_folder, reason="prepare",
                              site_notes=folder / "site_notes",
-                             writer=Writer(paths, ask) if settings.write_long_answers else None,
+                             writer=Writer(paths, ask) if settings.drafts_answers else None,
                              matcher=QuestionMatcher(paths, ask_matcher) if settings.match_questions_by_meaning else None)
             leg = Leg(ctx)
             run = real_application_agent(paths, lambda: settings)

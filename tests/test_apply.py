@@ -431,3 +431,56 @@ def test_never_click_next_leaves_every_page_turn_to_you(ready):
     assert all("click" not in leg["calls"] for leg in running.apply_agent.legs)
     assert [leg["reason"] for leg in running.apply_agent.legs] == ["prepare", "continue_after_input",
                                                                    "continue_after_input"]
+
+
+def test_prepare_attaches_the_resume_chosen_for_the_job(ready):
+    """With resumes to send, the chosen one is attached, never the master resume; unclear means you choose."""
+    from conftest import RESUME_LINES, make_pdf
+
+    from app.profile import send
+
+    running = ready
+    soft = send.add(running.paths.profile, "Sam_Rivera_Software.pdf", make_pdf(RESUME_LINES + ["Software"]),
+                    use_for="web development, backend")
+    hard = send.add(running.paths.profile, "Sam_Rivera_Hardware.pdf", make_pdf(RESUME_LINES + ["Hardware"]),
+                    use_for="hardware, PCB design")
+    job_id = add_practice_job(running, "greenhouse")
+    running.agents.override["resume_picker"] = {"resume_id": "", "why": ""}
+
+    # Nothing fits "Robotics Software Intern" clearly and there is no fallback: you are asked first.
+    body = press(running, job_id, "prepare", expect=409)
+    assert "Choose which of your resumes to send" in body["message"]
+    assert any(c["name"] == "resume_picker" for c in running.agents.calls)
+    assert job_of(running, job_id)["status"] == "new"
+
+    status, _, _ = running.call("PUT", f"/api/jobs/{job_id}/resume", {"resume_id": hard.id})
+    assert status == 200
+    press(running, job_id, "prepare")
+    job = wait_for(running, job_id)
+    app = details(running, job_id)
+    resume_field = next(f for f in app["fields"] if f["label"] == "Resume/CV")
+    assert resume_field["value"] == "Sam_Rivera_Hardware.pdf" and resume_field["source"] == "resume"
+    assert "Attached your Hardware resume (Sam_Rivera_Hardware.pdf). Why this one: You chose it" in json.dumps(app["events"])
+    assert job["application"]["resume_sent"] == "Sam_Rivera_Hardware.pdf"
+    assert soft.file not in json.dumps(app)
+
+    press(running, job_id, "applied")
+    done = job_of(running, job_id)
+    assert done["application"]["resume_sent"] == "Sam_Rivera_Hardware.pdf"
+
+
+def test_the_picker_agent_settles_an_unclear_job(ready):
+    from conftest import RESUME_LINES, make_pdf
+
+    from app.profile import send
+
+    running = ready
+    send.add(running.paths.profile, "Web.pdf", make_pdf(RESUME_LINES + ["Web"]), use_for="web development")
+    hard = send.add(running.paths.profile, "Robots.pdf", make_pdf(RESUME_LINES + ["Robots"]), use_for="robot hardware")
+    job_id = add_practice_job(running, "greenhouse")
+    running.agents.override["resume_picker"] = lambda request: {"resume_id": hard.id, "why": "Robot arm work."}
+    press(running, job_id, "prepare")
+    job = wait_for(running, job_id)
+    assert job["resume_choice"]["by"] == "agent" and job["resume_choice"]["resume_id"] == hard.id
+    assert job["will_send"]["reason"] == "Robot arm work."
+    assert job["application"]["resume_sent"] == "Robots.pdf"

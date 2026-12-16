@@ -388,6 +388,7 @@ dialog h2 { font-size: var(--step-2); font-weight: 600; font-stretch: var(--narr
 }
 .choice { border: 0; margin: 14px 0 0; padding: 0; min-width: 0; }
 .choice .setting-group { margin-bottom: 2px; }
+.setting-group-sub { display: block; padding: 0; font-weight: 600; font-size: var(--step--1); color: var(--graphite); }
 .choice-row {
   display: grid; grid-template-columns: auto 1fr; gap: 0 12px; align-items: start;
   margin-top: 10px; padding: 10px 12px; cursor: pointer;
@@ -572,3 +573,16 @@ textarea.answer-input { resize: vertical; }
 
 .diagnostics { white-space: pre-wrap; font-size: 0.8rem; max-height: 14rem; overflow: auto; margin-top: 0.5rem; }
 .update-notice { margin: 0 0 0.75rem; }
+
+.job-send { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 4px; font-size: var(--step--1); color: var(--graphite); }
+.job-send b { color: var(--ink); }
+.job-send .send-select { font: inherit; color: var(--ink); padding: 2px 6px; border: 1px solid var(--edge); border-radius: 4px; background: var(--sheet); }
+.send-resume { border: 1px solid var(--rule); border-radius: 6px; padding: 12px; margin: 8px 0; }
+.send-resume .send-file { margin: 0 0 8px; font-size: var(--step--1); color: var(--graphite); }
+.send-resume .send-file b { color: var(--ink); }
+.send-resume .send-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.send-resume .send-row > label { display: flex; flex-direction: column; gap: 4px; font-size: var(--step--1); }
+.send-resume .send-name { flex: 0 1 12rem; }
+.send-resume .send-use { flex: 1 1 18rem; }
+.send-resume .send-row input[type="text"] { width: 100%; }
+.send-resume .send-fallback { flex-direction: row !important; align-items: center; }

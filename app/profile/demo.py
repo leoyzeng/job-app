@@ -110,6 +110,18 @@ async def demo_ask(*, name: str, instructions: str, prompt: str, schema: dict) -
         from ..apply.questions import demo_match
 
         data = demo_match(json.loads(prompt))
+    elif name == "option_chooser":
+        from ..apply.choose import demo_choose
+
+        data = demo_choose(json.loads(prompt))
+    elif name == "change_reviewer":
+        from ..apply.review import demo_review
+
+        data = demo_review(json.loads(prompt))
+    elif name == "resume_picker":
+        from ..apply.pick import demo_pick
+
+        data = demo_pick(json.loads(prompt))
     elif name == "writing_agent":
         from ..apply.writer import demo_draft
 

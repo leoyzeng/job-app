@@ -294,6 +294,9 @@
         match.resume_note && h("span", { class: "resume-note" }, match.resume_note)));
     }
 
+    const sendLine = resumeLine(job);
+    if (sendLine) main.append(sendLine);
+
     main.append(h("p", { class: "job-more" }, h("button", {
       type: "button", class: "linklike", "data-action": "details", "aria-expanded": String(open),
       onclick: () => { open ? state.open.delete(job.id) : state.open.add(job.id); render(); },
@@ -324,6 +327,39 @@
 
     if (open) row.append(...[].concat(detailsBlock(job)));
     return row;
+  }
+
+  // Which of your resumes to send goes with this job (Profile, step 4), and a menu to change it.
+  const CHOSEN_BY = {
+    you: "You chose it.", only: "Your only resume to send.", fallback: "Nothing else fitted: your fallback resume.",
+  };
+
+  function resumeLine(job) {
+    const resumes = (state.data.profile && state.data.profile.send_resumes) || [];
+    const app = job.application || {};
+    if (job.status === "applied" || job.group === "hidden") {
+      return app.resume_sent ? h("p", { class: "job-send" }, h("b", null, "Sent"), " ", app.resume_sent) : null;
+    }
+    const will = job.will_send || {};
+    if (!will.choosing || !resumes.length) return null;
+    const select = h("select", {
+      class: "send-select", "aria-label": `Resume to send to ${job.company}`, "data-job": job.id,
+      onchange: async (event) => {
+        const result = await api("PUT", `/api/jobs/${encodeURIComponent(job.id)}/resume`, { resume_id: event.target.value });
+        if (!result.ok) toast((result.data && result.data.message) || "Could not change the resume.");
+      },
+    }, !will.resume_id && h("option", { value: "", selected: true, disabled: true }, "Choose a resume"),
+      ...resumes.map((r) => h("option", { value: r.id, selected: r.id === will.resume_id }, r.name)));
+    const why = will.resume_id ? (CHOSEN_BY[will.by] || will.reason || "") : will.note;
+    const parts = [h("b", null, "Will send"), select];
+    if (why) parts.push(h("span", { class: "send-why" }, why));
+    if (will.by === "you") {
+      parts.push(h("button", {
+        type: "button", class: "linklike",
+        onclick: async () => { await api("PUT", `/api/jobs/${encodeURIComponent(job.id)}/resume`, { resume_id: "" }); },
+      }, "Let Job App choose"));
+    }
+    return h("p", { class: "job-send" }, ...parts);
   }
 
   function detailsBlock(job) {
@@ -762,6 +798,9 @@
     for (const radio of document.querySelectorAll("#set-browser input[type=radio]")) {
       radio.checked = radio.value === settings.browser.mode;
     }
+    for (const radio of document.querySelectorAll("#set-autonomy input[type=radio]")) {
+      radio.checked = radio.value === (settings.autonomy || "high");
+    }
     const browserInfo = state.data.browser || {};
     $("#own-chrome-help").textContent = browserInfo.chrome_found === false
       ? "Chrome was not found on this computer, so postings open in your default browser. Autofill still runs in Job App's browser window."
@@ -827,6 +866,25 @@
       input.removeAttribute("aria-invalid");
     } else {
       input.setAttribute("aria-invalid", "true");
+      note.textContent = "";
+      toast((result.data && result.data.message) || "That setting could not be saved.");
+    }
+  }
+
+  async function saveAutonomy(event) {
+    const radio = event.currentTarget;
+    const note = $("#settings-saved");
+    const before = state.data.settings.autonomy || "high";
+    const patch = { autonomy: radio.value };
+    if (radio.value === "high") patch.write_long_answers = true;
+    const result = await api("PUT", "/api/settings", patch);
+    if (result.ok) {
+      state.data.settings = result.data.settings;
+      note.textContent = "Saved.";
+    } else {
+      for (const other of document.querySelectorAll("#set-autonomy input[type=radio]")) {
+        other.checked = other.value === before;
+      }
       note.textContent = "";
       toast((result.data && result.data.message) || "That setting could not be saved.");
     }
@@ -949,6 +1007,9 @@
   }
   for (const radio of document.querySelectorAll("#set-browser input[type=radio]")) {
     radio.addEventListener("change", saveBrowser);
+  }
+  for (const radio of document.querySelectorAll("#set-autonomy input[type=radio]")) {
+    radio.addEventListener("change", saveAutonomy);
   }
   for (const input of document.querySelectorAll("#dlg-settings [data-setting-path]")) {
     input.addEventListener("change", saveField);

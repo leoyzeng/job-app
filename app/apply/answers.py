@@ -35,7 +35,7 @@ STOP = {
 JOB_SPECIFIC = re.compile(
     r"\bwhy (do you want|are you interested|would you like|do you wish)|\bwhy (this|our) (role|company|team|position)"
     r"|what (excites|interests|attracts|draws) you|\binterest(ed)? in (joining|working)|tell us why")
-CHOICE_KINDS = {"select", "radio", "combobox", "choice", "checkbox", "multiselect", "checkbox_group"}
+CHOICE_KINDS = {"select", "radio", "combobox", "choice", "checkbox", "multiselect", "checkbox_group", "search_select"}
 
 
 def norm_question(text: str) -> str:
@@ -45,6 +45,16 @@ def norm_question(text: str) -> str:
 
 def content_words(text: str) -> set[str]:
     return {w for w in norm_question(text).split() if w not in STOP and len(w) > 1}
+
+
+def generic_label(question: str) -> bool:
+    """A short label such as "First Name" or "Location", which means different things under different headings."""
+    return "?" not in str(question) and len(content_words(question)) <= 3
+
+
+def section_key(section: str) -> str:
+    """The section, without an entry number: "Work Experience 2" -> "work experience"."""
+    return " ".join(re.sub(r"\s*\d{1,2}$", "", norm_question(section)).split())
 
 
 def family(kind: str) -> str:
@@ -74,6 +84,9 @@ class Answer(BaseModel):
     scope: str = "global"                # global, job_specific
     topic: str = ""                      # what it is about, from the question matcher (e.g. work_authorization)
     place: str = ""                      # the country it is about, when it is about one
+    # The form section a short, generic label was answered under ("Preferred Name" for "First Name"): such an
+    # answer is only offered under a section of the same name, so a preferred first name never fills your legal one.
+    section: str = ""
     times_used: int = 0
     first_seen: dict = Field(default_factory=dict)
     updated_at: str = Field(default_factory=now_iso)
@@ -139,9 +152,12 @@ class AnswerStore:
                 return answer
         raise KeyError(answer_id)
 
-    def candidates(self, question: str, kind: str, *, company: str = "") -> list[Candidate]:
-        """Saved answers that may answer this question, best first. The agent decides whether "similar" ones fit."""
+    def candidates(self, question: str, kind: str, *, company: str = "", section: str = "") -> list[Candidate]:
+        """Saved answers that may answer this question, best first. The agent decides whether "similar" ones fit.
+
+        An answer saved under a section only answers fields under a section of the same name."""
         self._fresh()
+        here = section_key(section)
         wanted = norm_question(question)
         words = content_words(question)
         if not wanted:
@@ -151,6 +167,8 @@ class AnswerStore:
             if answer.scope == "job_specific":
                 continue
             if family(answer.field_kind) != family(kind):
+                continue
+            if answer.section and answer.section != here:
                 continue
             best, match = 0.0, ""
             for wording in answer.wordings():
@@ -184,17 +202,21 @@ class AnswerStore:
         return answer_id
 
     def learn(self, question: str, kind: str, options: list[str], value: Any, *, source: str, job_id: str,
-              sensitive: bool, company: str = "", topic: str = "", place: str = "") -> tuple[Optional[Answer], str]:
-        """Save your answer to a question. Returns (answer, "created" | "updated" | "corrected" | "same" | "skipped")."""
+              sensitive: bool, company: str = "", topic: str = "", place: str = "",
+              section: str = "") -> tuple[Optional[Answer], str]:
+        """Save your answer to a question. Returns (answer, "created" | "updated" | "corrected" | "same" | "skipped").
+
+        ``section`` is the heading the field sat under; it is kept only for short, generic labels."""
         self._fresh()
         if value in (None, "", []) or not norm_question(question):
             return None, "skipped"
+        section = section_key(section) if generic_label(question) else ""
         scope = "global"
         text = norm_question(question)
         if JOB_SPECIFIC.search(text) or (company and norm_question(company) and norm_question(company) in text):
             scope = "job_specific"
         existing = next((a for a in self.data.answers
-                         if family(a.field_kind) == family(kind) and a.scope == scope
+                         if family(a.field_kind) == family(kind) and a.scope == scope and a.section == section
                          and any(norm_question(w) == text for w in a.wordings())
                          and (scope == "global" or a.first_seen.get("job") == job_id)), None)
         now = now_iso()
@@ -218,7 +240,7 @@ class AnswerStore:
         answer = Answer(
             id=self._new_id(), question=" ".join(str(question).split())[:500], field_kind=kind,
             options_seen=list(options or [])[:40], answer=value, source=source,
-            sensitivity="sensitive" if sensitive else "normal", scope=scope, topic=topic, place=place,
+            sensitivity="sensitive" if sensitive else "normal", scope=scope, topic=topic, place=place, section=section,
             first_seen={"job": job_id, "at": now[:10]}, updated_at=now,
         )
         self.data.answers.append(answer)

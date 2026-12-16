@@ -18,6 +18,7 @@ the agent misreads its instructions or a web page tries to mislead it:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -32,8 +33,9 @@ from ..forms import FillError, fill, read_page
 from ..forms import click as engine_click
 from ..forms.certain import certain_values
 from ..forms.fill import match_option, norm
-from ..forms.model import Field, Reading, is_empty
+from ..forms.model import MANY_OF_KINDS, ONE_OF_KINDS, Field, Reading, is_empty
 from ..profile.models import Facts
+from . import entries, screen
 from .answers import AnswerStore
 from .questions import SENSITIVE_TOPICS, QuestionInfo, QuestionMatcher, matchable
 from .record import ApplicationRecord, NeedItem
@@ -46,6 +48,8 @@ PURPOSES = {"open_form": ("open_application",), "next_page": ("next",), "add_ent
 DISMISS = re.compile(r"\b(reject( all)?|decline|necessary only|essential only|only necessary|close|dismiss|no,? thanks|not now|got it)\b", re.I)
 EXPAND = re.compile(r"\b(show more|see more|expand|more details|read more)\b", re.I)
 FILL_SOURCES = ("profile", "resume", "saved_answer", "inferred")
+SKILLS_LABEL = re.compile(r"^\s*(type to add |add |your |key |technical |relevant )?skills?\b", re.I)
+MAX_SKILLS = 20
 LONG_TEXT = 300
 
 
@@ -63,8 +67,45 @@ class LegContext:
     site_notes: Path
     writer: Optional[Callable[..., Awaitable[dict]]] = None
     matcher: Optional[QuestionMatcher] = None     # recognises questions by meaning, when switched on
+    chooser: Optional[Any] = None                 # choose.OptionChooser: learned alternatives and closest matches
+    requirements: dict = field(default_factory=dict)   # your requirements in your words: {"hard": [...], "soft": [...]}
     on_event: Callable[[str], None] = lambda text: None
     extra: dict = field(default_factory=dict)
+
+
+def make_choose(chooser, autonomy: str, job: Job, sensitive_keys: set[str], picks: dict[str, list]):
+    """The callback the form engine asks when no option matches a wanted value (see choose.py).
+
+    Every pick is kept in ``picks`` (field key -> list of dicts), so it can be noted for review.
+    """
+    if chooser is None:
+        return None
+
+    async def choose(field: Field, wanted: str, options: list[str]) -> Optional[str]:
+        sensitive = field.category.startswith("sensitive:") or field.key in sensitive_keys
+        pick = await chooser.choose(field, wanted, options, autonomy=autonomy, sensitive=sensitive,
+                                    job={"company": job.company, "title": job.title})
+        if pick is None:
+            return None
+        picks.setdefault(field.key, []).append({"wanted": wanted, "option": pick.option, "relation": pick.relation,
+                                                "why": pick.why})
+        return pick.option
+
+    return choose
+
+
+PICK_KINDS = {"learned": "an alternative you chose before", "same": "the same thing in other words",
+              "close": "the closest option offered", "broader": "a broader option"}
+
+
+def note_picks(record: ApplicationRecord, picks: dict[str, list], labels: dict[str, str]) -> None:
+    """Put each pick that was not an exact match on the review list, with its reason."""
+    for key, items in picks.items():
+        label = labels.get(key, key).rstrip(" :?*")
+        for item in items:
+            kind = PICK_KINDS.get(item["relation"], "a close option")
+            why = f" {item['why'].strip()}" if item.get("why") else ""
+            record.add_review_note(f"{label}: chose '{item['option']}' for your '{item['wanted']}' ({kind}).{why}")
 
 
 def _clip_options(options: list[str], limit: int = 60) -> list[str]:
@@ -73,18 +114,7 @@ def _clip_options(options: list[str], limit: int = 60) -> list[str]:
     return options[:limit] + [f"... and {len(options) - limit} more"]
 
 
-DEGREE_WORDS = (("doctor", ("doctor", "ph.d", "phd")), ("master", ("master",)), ("bachelor", ("bachelor",)),
-                ("associate", ("associate",)))
-
-
-def degree_option(degree: str, options: list[str]) -> Optional[str]:
-    """The option for the same level of degree ("Master of Science" -> "Master's Degree"), if exactly one fits."""
-    lowered = degree.lower()
-    for _name, words in DEGREE_WORDS:
-        if any(w in lowered for w in words):
-            fits = [o for o in options if any(w in o.lower() for w in words)]
-            return fits[0] if len(fits) == 1 else None
-    return None
+degree_option = entries.degree_option      # kept here for older imports
 
 
 class Leg:
@@ -98,6 +128,12 @@ class Leg:
         self.next_clicks = 0
         self.calls: list[str] = []
         self._suggested: dict[str, dict] = {}
+        self._date_order: dict[str, int] = {}
+        self._resume_md: Optional[str] = None
+        self.failed_keys: set[str] = set()      # fields and buttons the normal tools could not operate in this leg
+        self._failed_values: dict[str, tuple[str, str]] = {}   # field -> (value that failed, why), this leg
+        self.screen_actions = 0
+        self.screen_field: Optional[screen.Target] = None
         self._questions: dict[str, QuestionInfo] = {}
         for key, saved in (ctx.record.state.questions or {}).items():
             try:
@@ -153,9 +189,14 @@ class Leg:
         record = self.ctx.record.field(f.key)
         if record is not None and record.user_changed and not is_empty(record.value):
             return {"value": record.value, "source": "user", "note": "You entered this earlier in this application."}
-        if f.key in certain:
-            return {"value": certain[f.key], "source": "profile"}
         candidates = self._candidates(f)
+        if f.key in certain:
+            override = next((c for c in candidates if c.match == "exact" and c.answer.source == "user_correction"), None)
+            if override is None:
+                return {"value": certain[f.key], "source": "profile"}
+            return {"value": override.answer.answer, "source": "saved_answer", "answer_id": override.answer.id,
+                    "match": "exact", "note": "You corrected your profile's value for this question before; this is "
+                                              "your correction."}
         info = self._questions.get(f.key)
         if info is not None and info.relation in ("same", "derived") and info.answer_id and not any(
                 c.match == "exact" for c in candidates):
@@ -166,7 +207,7 @@ class Leg:
                 suggestion["sensitive"] = True
             return suggestion
         if not candidates:
-            return self._education_suggestion(f)
+            return self._entry_suggestion(f) or self._education_suggestion(f) or self._skills_suggestion(f)
         best = candidates[0]
         saved = best.answer.answer
         value = saved
@@ -174,7 +215,8 @@ class Leg:
         if f.options and f.kind in ("select", "radio", "choice", "combobox") and isinstance(saved, str):
             value = match_option(saved, f.options)
             if value is None:
-                note = f"Your saved answer was '{saved}', which matches none of these choices."
+                value = saved
+                note = f"Your saved answer '{saved}' matches none of these choices as written." + entries.NOT_OFFERED
         suggestion = {"value": value, "source": "saved_answer", "answer_id": best.answer.id, "match": best.match}
         if best.match == "similar":
             suggestion["saved_question"] = best.answer.question
@@ -187,9 +229,46 @@ class Leg:
     def _candidates(self, f: Field) -> list:
         """Saved answers that may be used for this field. A sensitive question, or a saved answer you marked
         sensitive, only ever matches the same question: "similar" wording is not enough."""
-        found = self.ctx.answers.candidates(f.label, f.kind, company=self.ctx.job.company)
+        found = self.ctx.answers.candidates(f.label, f.kind, company=self.ctx.job.company, section=f.section)
         sensitive_field = f.category.startswith("sensitive:")
         return [c for c in found if c.match == "exact" or not (sensitive_field or c.answer.sensitivity == "sensitive")]
+
+    def _entry_suggestion(self, f: Field) -> Optional[dict]:
+        """A value from the profile for a field inside a numbered entry ("Work Experience 2", "Education 1")."""
+        return entries.suggest(f, self.ctx.facts, self._date_order, resume_text=self._resume_text(),
+                               reading=self.reading)
+
+    def _resume_text(self) -> str:
+        if self._resume_md is None:
+            path = self.ctx.profile_folder / "resume.md"
+            try:
+                self._resume_md = path.read_text(encoding="utf-8")[:40000] if path.exists() else ""
+            except OSError:
+                self._resume_md = ""
+        return self._resume_md
+
+    def _skills_suggestion(self, f: Field) -> Optional[dict]:
+        """Your skills, for a Skills field: one value each for a list you search, or a line for a text box."""
+        skills = [s for s in self.ctx.facts.skills if s.strip()]
+        if not skills or not SKILLS_LABEL.search(f.label) or f.category.startswith("sensitive:"):
+            return None
+        note = "Your skills from your profile."
+        if f.kind in ("search_select", "multiselect"):
+            value: Any = skills[:MAX_SKILLS]
+            if f.kind == "search_select":
+                note += (" The fill tool searches for each one and adds them one at a time; skills the list does not "
+                         "have are left out and reported. That is fine: do not call need_user for them.")
+        elif f.kind == "checkbox_group" and f.options:
+            value = [o for o in f.options if any(match_option(s, [o]) for s in skills)]
+            if not value:
+                return None
+        elif f.kind in ("text", "textarea"):
+            value = ", ".join(skills[:MAX_SKILLS])
+        else:
+            return None
+        if len(skills) > MAX_SKILLS and f.kind != "checkbox_group":
+            note += f" The first {MAX_SKILLS} of {len(skills)}."
+        return {"value": value, "source": "resume", "note": note}
 
     def _education_suggestion(self, f: Field) -> Optional[dict]:
         """School, degree and discipline from the first (most recent) education entry in the resume."""
@@ -200,14 +279,15 @@ class Leg:
         if not wanted:
             return None
         value: Optional[str] = wanted
+        note = "From the most recent education entry in the resume."
         if f.options:
             if f.category == "degree":
                 value = degree_option(wanted, f.options)
             else:
-                value = next((o for o in f.options if norm(o) == norm(wanted)), None)
+                value = match_option(wanted, f.options) or next((o for o in f.options if norm(o) == norm(wanted)), None)
             if value is None:
-                return None
-        return {"value": value, "source": "resume", "note": "From the most recent education entry in the resume."}
+                value, note = wanted, note + entries.NOT_OFFERED
+        return {"value": value, "source": "resume", "note": note}
 
     def _field_view(self, f: Field, certain: dict[str, Any]) -> dict:
         view: dict[str, Any] = {"id": f.key, "label": f.label or "(no label)", "kind": f.kind}
@@ -219,6 +299,9 @@ class Leg:
             view["options"] = _clip_options(f.options)
         elif f.kind == "combobox":
             view["options"] = "not listed until opened; give the value you want and the tool picks the matching choice"
+        elif f.kind == "search_select":
+            view["options"] = ("a search list: give the value you want (or a list of values); the tool types it, "
+                               "presses Enter and picks the matching result")
         info = self._questions.get(f.key)
         if info is not None and info.asks and norm(info.asks) != norm(f.label):
             view["asks"] = info.asks
@@ -291,6 +374,7 @@ class Leg:
         await self._match_questions(reading)
         certain = self._certain(reading)
         self._suggested = {}
+        self._date_order = {}
         notices = []
         if reading.captcha:
             notices.append("A CAPTCHA is on this page. Only the user can solve it.")
@@ -300,13 +384,26 @@ class Leg:
         if not visible and any(b.role == "open_application" for b in reading.buttons):
             notices.append("No form fields yet: this looks like the job description. Open the form with click, purpose open_form.")
         needs = [n.label for n in self.ctx.record.state.needs]
+        repeating = entries.sections(reading, self.ctx.facts)
+        for info in repeating:
+            if info["on_form"] < info["in_profile"]:
+                notices.append(
+                    f"{info['section']}: {info['on_form']} of the {info['in_profile']} entries in the user's profile are "
+                    f"on the form. Add the next one with click (id {info['add_button']}, purpose add_entry), call "
+                    "get_page, and fill its fields from their suggested values. Repeat until all are on the form.")
+        others = [o for o in reading.others if o.get("visible")]
+        if others:
+            notices.append("Controls the form engine cannot operate: " + "; ".join(
+                f"'{o.get('text') or o.get('role')}' ({o.get('role')}, under {o.get('section') or 'no heading'})"
+                for o in others[:8]) + ". If one needs an answer, use the screen tools.")
         return {
             "url": reading.url, "title": reading.title, "step": reading.progress or None,
             "page_number": self.ctx.record.state.page, "notices": notices,
             "fields": [self._field_view(f, certain) for f in reading.fields[:150]],
-            "buttons": [{"id": b.key, "text": b.text, "kind": b.role,
+            "buttons": [{"id": b.key, "text": b.text, "kind": b.role, "section": b.section or None,
                          "you_may_click": self._may_click(b.role, b.text) and not b.disabled}
                         for b in reading.buttons[:40]],
+            "repeating_sections": repeating,
             "needs_you": needs,
         }
 
@@ -328,6 +425,11 @@ class Leg:
                 refused.append({"id": key, "status": "refused", "message": "There is no field with that id on the page now."})
                 continue
             problem = self._fill_problem(f, value, source, item)
+            tried = self._failed_values.get(key)
+            if not problem and tried and tried[0] == norm(json.dumps(value, default=str)):
+                # The same value already failed in this field: trying again only scrolls the page about.
+                problem = (f"This value did not take a moment ago ({tried[1][:200]}). Do not try it again: use the "
+                           "screen tools, or call need_user for this field.")
             if problem:
                 refused.append({"id": key, "label": f.label, "status": "refused", "message": problem})
                 if f.rule:
@@ -337,16 +439,27 @@ class Leg:
                 continue
             to_fill[key] = value
             meta[key] = (f, source, reason, str(item.get("answer_id") or ""))
-        results = await fill(self.ctx.page, to_fill, allowed_files=[self.ctx.profile_folder, self.ctx.record.drafts]) if to_fill else []
+        picks: dict[str, list] = {}
+        sensitive_keys = {k for k, info in self._questions.items() if info.sensitive or info.topic in SENSITIVE_TOPICS}
+        choose = make_choose(self.ctx.chooser, self.ctx.settings.autonomy, self.ctx.job, sensitive_keys, picks)
+        results = await fill(self.ctx.page, to_fill, allowed_files=[self.ctx.profile_folder, self.ctx.record.drafts],
+                             choose=choose) if to_fill else []
+        note_picks(self.ctx.record, picks, {k: meta[k][0].label for k in picks if k in meta})
         out = list(refused)
         for result in results:
             f, source, reason, answer_id = meta[result.key]
             ok = result.status == "ok"
+            if not ok:
+                self.failed_keys.add(f.key)
+                self._failed_values[f.key] = (norm(json.dumps(to_fill[f.key], default=str)), result.message or result.status)
+            else:
+                self._failed_values.pop(f.key, None)
             match = self._suggested.get(f.key, {}).get("match", "") if source == "saved_answer" else ""
             self.ctx.record.upsert(f.key, label=f.label, kind=f.kind, category=f.category, options=f.options,
                                    required=f.required, value=result.now if ok else result.wanted, source=source,
                                    answer_id=answer_id, match=match, filled_by="agent", verified=ok, reason=reason,
-                                   page=self.ctx.record.state.page)
+                                   page=self.ctx.record.state.page, wanted=to_fill[f.key],
+                                   pick=(picks.get(f.key) or [None])[-1])
             if ok and source == "saved_answer" and answer_id:
                 self.ctx.answers.used(answer_id)
             if ok and match in ("same_meaning", "derived"):
@@ -356,6 +469,10 @@ class Leg:
                         + (", worked out from it" if match == "derived" else "") + ". Check it.")
                 if note not in self.ctx.record.state.review_notes:
                     self.ctx.record.state.review_notes.append(note)
+            if ok and source == "inferred":
+                self.ctx.record.add_review_note(
+                    f"{f.label.rstrip(' :?*')}: worked out by the agent as '{str(result.now)[:120]}'"
+                    + (f" ({reason})" if reason else "") + ". Check it.")
             if ok:
                 self.ctx.record.drop_need(key=f.key)
             out.append({"id": result.key, "label": result.label, "status": result.status, "now": result.now,
@@ -379,9 +496,11 @@ class Leg:
             return f"source must be one of {', '.join(FILL_SOURCES)}. Long text goes through draft_long_answer."
         if record is not None and record.user_changed and not is_empty(f.value) and norm(f.value) != norm(value):
             return "The user entered this value. Leave it as it is."
-        if f.kind == "textarea" and isinstance(value, str) and len(value) > LONG_TEXT and source != "saved_answer":
-            return "Long written answers come from draft_long_answer, not from you."
         suggestion = self._suggested.get(f.key) or {}
+        from_profile = source == "resume" and suggestion.get("source") == "resume" and suggestion.get("value") == value
+        if f.kind == "textarea" and isinstance(value, str) and len(value) > LONG_TEXT and source != "saved_answer" \
+                and not from_profile:
+            return "Long written answers come from draft_long_answer, not from you."
         info = self._questions.get(f.key)
         if source == "saved_answer" and info is not None and info.answer_id and info.relation in ("same", "derived") \
                 and str(item.get("answer_id") or "") == info.answer_id:
@@ -401,11 +520,30 @@ class Leg:
                     allowed.add(norm(mapped))
             if norm(value) not in allowed and value != saved:
                 return "A saved answer must be used exactly as the user gave it."
+        problem = self.autonomy_problem(f, source)
+        if problem:
+            return problem
         if f.category.startswith("sensitive:") and source != "saved_answer":
             return ("This is a sensitive question. It is only ever answered with the user's own saved answer. "
                     "If there is none, call need_user (required) or leave it blank (optional).")
         if source == "profile" and suggestion.get("source") == "profile" and norm(suggestion.get("value")) != norm(value):
             pass  # a profile fact formatted for the field is fine
+        return ""
+
+    def autonomy_problem(self, f: Optional[Field], source: str) -> str:
+        """What the autonomy setting allows for a value the agent worked out itself (source ``inferred``).
+
+        exact: nothing inferred. close: only picking among the options a choice field offers. high: anything sensible.
+        """
+        if source != "inferred":
+            return ""
+        level = self.ctx.settings.autonomy
+        if level == "exact":
+            return ("The user's autonomy setting is 'Exact only': fill only values taken from their profile, resume or "
+                    "saved answers. Call need_user for this field (required) or leave it (optional).")
+        if level == "close" and (f is None or f.kind not in ONE_OF_KINDS | MANY_OF_KINDS):
+            return ("The user's autonomy setting is 'Closest match': you may pick the closest offered option in a choice "
+                    "field, but not write your own answer into a text field. Call need_user (required) or leave it.")
         return ""
 
     async def upload_document(self, id: str, document: str) -> dict:  # noqa: A002 - the tool's own parameter name
@@ -419,7 +557,8 @@ class Leg:
         if document == "resume":
             path = self.ctx.resume
             if path is None:
-                return {"ok": False, "message": "There is no resume in the profile folder."}
+                return {"ok": False, "message": "No resume has been chosen to send with this application. "
+                                                "Call need_user for this field."}
             source = "resume"
         elif document == "cover_letter":
             drafts = sorted(self.ctx.record.drafts.glob("cover_letter*.docx")) if self.ctx.record.drafts.exists() else []
@@ -439,8 +578,10 @@ class Leg:
 
     async def draft_long_answer(self, id: str, guidance: str = "") -> dict:  # noqa: A002
         self.calls.append("draft_long_answer")
-        if not self.ctx.settings.write_long_answers:
-            return {"ok": False, "message": "Writing long answers is switched off in Settings. Call need_user for this field."}
+        if not self.ctx.settings.drafts_answers:
+            why = ("Drafting written answers needs the 'Higher autonomy' setting." if self.ctx.settings.autonomy != "high"
+                   else "Drafting written answers is switched off in Settings.")
+            return {"ok": False, "message": why + " Call need_user for this field."}
         if self.ctx.writer is None:
             return {"ok": False, "message": "The writing agent is not available. Call need_user for this field."}
         reading = await self._read()
@@ -509,6 +650,11 @@ class Leg:
             why_not = self._next_allowed()
             if why_not:
                 return {"ok": False, "message": why_not}
+        if purpose == "add_entry":
+            info = entries.section_of_button(reading, self.ctx.facts, id)
+            if info is not None and info["on_form"] >= info["in_profile"]:
+                return {"ok": False, "message": f"All {info['in_profile']} {info['section']} entries from the profile "
+                                                "are already on the form. Do not add empty ones."}
         if purpose == "open_form" and self.ctx.settings.never_click_next:
             return {"ok": False, "message": "Your settings say Job App never clicks Apply or Next. Call need_user "
                                           "asking the user to open the application form, then end with needs_input."}
@@ -516,6 +662,7 @@ class Leg:
         try:
             await engine_click(self.ctx.page, id, allow=allow)
         except FillError as exc:
+            self.failed_keys.add(id)
             return {"ok": False, "message": str(exc)}
         try:
             await self.ctx.page.wait_for_load_state("networkidle", timeout=8000)
@@ -555,7 +702,116 @@ class Leg:
         self.calls.append("screenshot")
         await self._read()
         mask = [self.ctx.page.locator(self._never_selector())]
-        return await self.ctx.page.screenshot(type="jpeg", quality=55, full_page=False, mask=mask)
+        await self._measure()
+        # Only the page's own contents: never the screen, other windows or other tabs.
+        return await self.ctx.page.screenshot(type="jpeg", quality=55, full_page=False, mask=mask, scale="css")
+
+    async def _measure(self) -> None:
+        """The visible page's size. A real window has no fixed viewport, so ask the page."""
+        try:
+            self._view = await self.ctx.page.evaluate("() => ({width: innerWidth, height: innerHeight})")
+        except Exception:  # noqa: BLE001
+            self._view = {}
+
+    def viewport(self) -> dict:
+        size = self.ctx.page.viewport_size or getattr(self, "_view", None) or {}
+        return {"width": size.get("width"), "height": size.get("height")}
+
+    # --- screen tools: the fallback (see screen.py) -----------------------------------------------
+
+    def _screen_refused(self, what: str, why: str) -> dict:
+        self._event(f"Screen: refused to {what}: {why}")
+        return {"ok": False, "message": why}
+
+    def _screen_budget(self) -> Optional[dict]:
+        if self.screen_actions >= screen.MAX_ACTIONS:
+            return {"ok": False, "message": f"The {screen.MAX_ACTIONS} screen actions for this leg are used up. "
+                                            "Call need_user for what is left, then end the leg."}
+        if self.reading is None:
+            return {"ok": False, "message": "Call get_page first."}
+        return None
+
+    async def _after_screen(self, done: str) -> dict:
+        self.screen_actions += 1
+        await screen.settle(self.ctx.page)
+        await self._read()
+        self._event(f"Screen: {done}")
+        return {"ok": True, "message": f"{done}. Take a screenshot or call get_page to see the result."}
+
+    async def screen_click(self, x: float, y: float, why: str = "") -> dict:
+        self.calls.append("screen_click")
+        stop = self._screen_budget()
+        if stop:
+            return stop
+        try:
+            x, y = float(x), float(y)
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "x and y are the point to click, in the screenshot's pixels."}
+        if not self.viewport().get("width"):
+            await self._measure()
+        size = self.viewport()
+        if x < 0 or y < 0 or (size.get("width") and x > size["width"]) or (size.get("height") and y > size["height"]):
+            return {"ok": False, "message": "That point is outside the visible page. Use screen_scroll, then take a "
+                                            "new screenshot."}
+        target = await screen.at_point(self.ctx.page, x, y)
+        if target is None:
+            return {"ok": False, "message": "There is nothing at that point of the page."}
+        problem = screen.click_problem(self, target)
+        if problem:
+            return self._screen_refused(f"click '{target.name()}'", problem)
+        if target.info.get("editable") or target.field_key:
+            self.screen_field = target
+        await self.ctx.page.mouse.click(x, y)
+        return await self._after_screen(f"clicked '{target.name()}' at ({round(x)}, {round(y)})"
+                                        + (f": {why[:120]}" if why else ""))
+
+    async def screen_type(self, text: str, source: str, why: str = "") -> dict:
+        self.calls.append("screen_type")
+        stop = self._screen_budget()
+        if stop:
+            return stop
+        text = str(text or "")
+        target = await screen.focused(self.ctx.page)
+        problem = screen.type_problem(self, text, str(source or ""), target)
+        if problem:
+            return self._screen_refused(f"type into '{target.name() if target else 'nothing'}'", problem)
+        await self.ctx.page.keyboard.type(text, delay=25)
+        label = target.info.get("label") or target.name()
+        key = target.field_key
+        field = self.reading.field(key) if key and self.reading else None
+        if field is not None:
+            self.ctx.record.upsert(field.key, label=field.label, kind=field.kind, category=field.category,
+                                   options=field.options, required=field.required, value=text, source=str(source),
+                                   filled_by="agent_screen", verified=False, reason=why[:300],
+                                   page=self.ctx.record.state.page)
+        self.ctx.record.add_review_note(f"Filled with screen actions: '{label[:120]}'. Check it.")
+        self.ctx.record.save()
+        return await self._after_screen(f"typed {len(text)} character(s) into '{label[:80]}' ({source})")
+
+    async def screen_key(self, key: str, why: str = "") -> dict:
+        self.calls.append("screen_key")
+        stop = self._screen_budget()
+        if stop:
+            return stop
+        key = str(key or "")
+        target = await screen.focused(self.ctx.page)
+        problem = screen.key_problem(self, key, target)
+        if problem:
+            return self._screen_refused(f"press {key}", problem)
+        await self.ctx.page.keyboard.press(" " if key == "Space" else key)
+        return await self._after_screen(f"pressed {key}" + (f" in '{target.name()}'" if target else ""))
+
+    async def screen_scroll(self, dy: float = 400, dx: float = 0) -> dict:
+        self.calls.append("screen_scroll")
+        try:
+            dy, dx = max(-3000.0, min(3000.0, float(dy))), max(-3000.0, min(3000.0, float(dx)))
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "dy (and dx) are how far to scroll, in pixels."}
+        size = self.viewport()
+        await self.ctx.page.mouse.move((size.get("width") or 800) / 2, (size.get("height") or 600) / 2)
+        await self.ctx.page.mouse.wheel(dx, dy)
+        await asyncio.sleep(0.3)
+        return {"ok": True, "message": f"Scrolled {round(dy)} pixels. Take a screenshot to see the page now."}
 
     async def inspect_element(self, id: str) -> dict:  # noqa: A002
         self.calls.append("inspect_element")
@@ -655,7 +911,8 @@ def build_brief(ctx: LegContext, user_changes: list[dict]) -> dict:
                 "found_via": ctx.job.source.found_via},
         "settings": {"pause_after_each_page": ctx.settings.pause_after_each_page,
                      "never_click_next": ctx.settings.never_click_next,
-                     "write_long_answers": ctx.settings.write_long_answers},
+                     "autonomy": ctx.settings.autonomy,
+                     "write_long_answers": ctx.settings.drafts_answers},
         "leg": {"reason": ctx.reason, "number": record.state.legs},
         "record": {
             "pages_done": record.state.pages_done, "current_page": record.state.page,
@@ -667,6 +924,7 @@ def build_brief(ctx: LegContext, user_changes: list[dict]) -> dict:
         "user_changes": user_changes,
         "needs_user": [{"label": n.label, "reason": n.reason, "required": n.required} for n in record.state.needs],
         "profile": compact_facts(ctx.facts),
+        **({"requirements": ctx.requirements} if ctx.requirements and ctx.settings.autonomy == "high" else {}),
         "site_notes": site_notes,
         "today": now_iso()[:10],
     }

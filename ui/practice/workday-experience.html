@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apply - Software Engineer Intern (Workday-style practice: My Experience)</title>
+<link rel="stylesheet" href="practice.css">
+<style>
+  .site-header { display: flex; gap: 16px; align-items: center; padding: 10px 24px; background: #fff; border-bottom: 1px solid #dde2e8; }
+  .site-header nav { display: flex; gap: 12px; }
+  .entry { border: 1px solid #dde2e8; border-radius: 6px; padding: 8px 16px 16px; margin: 12px 0; }
+  .prompt { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; border: 1px solid #aab4bf; border-radius: 4px; padding: 4px 8px; }
+  .prompt input { border: 0 !important; flex: 1; min-width: 120px; padding: 4px 0 !important; outline: 0; }
+  .pill { background: #e8eefc; border-radius: 12px; padding: 2px 10px; }
+  .prompt-icon { cursor: pointer; padding: 0 4px; }
+  .results { border: 1px solid #aab4bf; border-radius: 4px; background: #fff; margin-top: 4px; max-width: 420px; }
+  .results [role=option] { padding: 6px 12px; cursor: pointer; }
+  .results [role=option]:hover { background: #e8eefc; }
+  .switch { display: inline-block; width: 44px; height: 24px; border-radius: 12px; background: #aab4bf; position: relative; cursor: pointer; vertical-align: middle; }
+  .switch[aria-checked=true] { background: #1f4fc4; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 9px; background: #fff; }
+  .switch[aria-checked=true]::after { left: 23px; }
+</style>
+</head>
+<body>
+<p class="practice-banner">Practice application for Job App. Nothing typed here leaves this computer.</p>
+<header class="site-header" data-automation-id="header">
+  <strong>Practice Robotics careers</strong>
+  <nav>
+    <button type="button" data-automation-id="navigationItem-Search for Jobs">Search for Jobs</button>
+    <button type="button" data-automation-id="navigationItem-Candidate Home">Candidate Home</button>
+  </nav>
+  <button type="button" aria-haspopup="listbox" data-automation-id="utilityMenuButton">Settings</button>
+</header>
+<main data-automation-id="applyFlowPage">
+  <a href="https://jobs.example.com/practice-robotics/posting" data-automation-id="backToJobPosting">Back to Job Posting</a>
+  <h1>Software Engineer Intern (Summer 2027)</h1>
+  <p data-automation-id="progressBarActiveStep">current step 2 of 6</p>
+  <h2>My Experience</h2>
+
+  <h3>Work Experience</h3>
+  <div id="work"></div>
+  <button type="button" class="btn" data-automation-id="add-button" id="add-work">Add</button>
+
+  <h3>Education</h3>
+  <div id="education"></div>
+  <button type="button" class="btn" data-automation-id="add-button" id="add-education">Add Another</button>
+
+  <h3>Skills</h3>
+  <div id="skills"></div>
+
+  <h3>Resume/CV</h3>
+  <div class="field" data-automation-id="formField-resume">
+    <label for="resume-input">Drop files here or</label>
+    <input type="file" id="resume-input" data-automation-id="file-upload-input-ref" accept=".pdf,.docx">
+    <div id="resume-status"></div>
+  </div>
+
+  <h3>Websites</h3>
+  <div id="websites"></div>
+  <button type="button" class="btn" data-automation-id="add-button" id="add-website">Add</button>
+
+  <h3>Preferences</h3>
+  <div class="field" id="relocate-field">
+    <span class="question" id="relocate-label">Willing to relocate</span>
+    <div class="switch" role="switch" tabindex="0" aria-checked="false" aria-labelledby="relocate-label" id="relocate"></div>
+  </div>
+
+  <div class="nav" data-automation-id="pageFooter">
+    <button type="button" data-automation-id="pageFooterBackButton">Back</button>
+    <button type="button" class="btn--primary" data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+  </div>
+</main>
+<script src="practice.js"></script>
+<script>
+(() => {
+  const P = window.Practice;
+  const { el } = P;
+  // Like the real list, it has no "Electrical and Computer Engineering".
+  const FIELDS_OF_STUDY = ["Accounting", "Acoustics", "Actuarial Science", "Aerospace Engineering", "Biology",
+    "Computer Engineering", "Computer Science", "Electrical Engineering", "Engineering", "Mechanical Engineering",
+    "Robotics"];
+  const SKILLS = ["C (Programming Language)", "C NMR", "C/AL (Programming Language)", "C-Arm", "Unix C",
+    "C++ Programming Language", "Objective-C (Programming Language)", "Python (Programming Language)", "Python Scripting",
+    "ROS 2", "PyTorch", "Linux", "Git", "MATLAB", "STM32"];
+  const DEGREES = ["High School", "Associates", "Bachelors", "Masters", "Doctorate"];
+  window.practiceState = P.state;
+
+  function text(id, label, opts = {}) {
+    const input = el(opts.multiline ? "textarea" : "input", { id, "data-automation-id": opts.auto || id,
+      type: opts.multiline ? null : "text", "aria-required": opts.required ? "true" : null });
+    P.controlled(input, id);
+    return el("div", { class: "field", "data-automation-id": `formField-${id}` },
+      el("label", { for: id }, label, opts.required ? el("abbr", { title: "required", text: "*" }) : null), input);
+  }
+
+  /* Workday's dropdown: labelled by its label, a "Required" mark and the chosen value, which sits outside the button. */
+  function dropdown(id, label, options) {
+    if (!(id in P.state)) P.state[id] = "";
+    const value = el("span", { id: `${id}-value`, class: "visually-hidden" }, "Select One");
+    const button = el("button", { type: "button", id, class: "wd-dropdown", "aria-haspopup": "listbox",
+      "aria-labelledby": `${id}-label ${id}-req ${id}-value`, "aria-required": "true" }, "Select One");
+    let list = null;
+    button.addEventListener("click", () => {
+      if (list) { list.remove(); list = null; return; }
+      list = el("ul", { role: "listbox", class: "wd-list" }, options.map((o) => el("li", { role: "option", tabindex: "-1",
+        onclick: () => { P.set(id, o); list.remove(); list = null; } }, o)));
+      button.after(list);
+    });
+    P.onChange((key) => { if (key === id) { value.textContent = P.state[id] || "Select One";
+                                            button.textContent = P.state[id] || "Select One"; } });
+    return el("div", { class: "field", "data-automation-id": `formField-${id}` },
+      el("label", { id: `${id}-label` }, label), el("span", { id: `${id}-req`, class: "visually-hidden" }, "Required"),
+      button, value);
+  }
+
+  /* Workday's prompt: type, press Enter, pick a result. Typed text that is not picked is thrown away.
+     Like the real one: each result is an option inside another matching element, the list floats over the
+     page (catching clicks meant for what is underneath), Escape does not close it - only a click outside does -
+     and a multi-value list stays open after a pick, with a checkbox per result. */
+  function prompt(id, label, all, multiple) {
+    P.state[id] = [];
+    const input = el("input", { type: "text", id, "data-uxi-widget-type": "selectinput", placeholder: "Search",
+                                autocomplete: "off" });
+    const pills = el("span", { class: "pills" });
+    const help = el("span", { class: "prompt-icon", role: "button", tabindex: "0", "data-automation-id": "promptIcon",
+      "aria-label": "The field will alphabetically return the first 100 results and can also return specified matches." }, "≡");
+    const box = el("div", { class: "prompt", "data-automation-id": "multiselectInputContainer" }, pills, input, help);
+    const holder = el("div", { class: "field", "data-automation-id": `formField-${id}`, style: "position:relative" },
+      el("label", { for: id }, label), box);
+    let results = null;
+    function close() { if (results) { results.remove(); results = null; } }
+    function draw() {
+      pills.replaceChildren(...P.state[id].map((v) => el("span", { class: "pill", "data-automation-id": "selectedItem",
+        "data-automation-label": v }, el("span", { "data-automation-id": "promptSelectionLabel" }, v))));
+    }
+    function choose(o) {
+      if (multiple) P.state[id] = P.state[id].includes(o) ? P.state[id].filter((x) => x !== o) : [...P.state[id], o];
+      else P.state[id] = [o];
+      draw();
+      if (!multiple) { input.value = ""; close(); } else show(current);
+    }
+    let current = [];
+    function show(list) {
+      current = list;
+      close();
+      results = el("div", { class: "results", "data-behavior-click-outside-close": "topmost", role: "listbox",
+                            style: "position:absolute;left:0;right:0;top:100%;z-index:10;max-height:260px;overflow:auto" },
+        list.length ? list.map((o) => el("div", { "data-automation-id": "promptLeafNode", role: "option",
+          onmousedown: (e) => { e.preventDefault(); choose(o); } },
+          multiple ? el("input", { type: "checkbox", tabindex: "-1", checked: P.state[id].includes(o) ? true : null }) : null,
+          el("div", { "data-automation-id": "promptOption", "data-automation-label": o }, o)))
+          : [el("div", { "data-automation-id": "promptNoItems" }, "No Items.")]);
+      holder.append(results);
+    }
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const typed = input.value.trim().toLowerCase();
+        setTimeout(() => show(all.filter((o) => o.toLowerCase().includes(typed))), 300);
+      }
+    });
+    document.addEventListener("mousedown", (event) => {
+      if (results && !results.contains(event.target) && !box.contains(event.target)) { input.value = ""; close(); }
+    });
+    help.addEventListener("click", () => show(all));
+    draw();
+    return holder;
+  }
+
+  function dateGroup(id, label) {
+    const seg = (part, ph) => {
+      const input = el("input", { type: "text", role: "spinbutton", "aria-label": part, placeholder: ph,
+                                  "data-automation-id": `dateSection${part}-input`, id: `${id}-${part}` });
+      P.controlled(input, `${id}-${part}`);
+      input.addEventListener("blur", () => { if (/^0\d$/.test(input.value)) P.set(`${id}-${part}`, String(Number(input.value))); });
+      return input;
+    };
+    return el("div", { class: "field", role: "group", "aria-labelledby": `${id}-label` },
+      el("label", { id: `${id}-label` }, label),
+      el("div", { class: "date-segments", "data-automation-id": "dateInputWrapper" }, seg("Month", "MM"), "/", seg("Year", "YYYY")));
+  }
+
+  let works = 0;
+  document.getElementById("add-work").addEventListener("click", () => {
+    works += 1;
+    const n = works;
+    const current = el("input", { type: "checkbox", id: `work${n}-current` });
+    current.addEventListener("change", () => { P.state[`work${n}-current`] = current.checked; });
+    document.getElementById("work").append(el("div", { class: "entry" },
+      el("h4", null, `Work Experience ${n}`),
+      text(`work${n}-title`, "Job Title", { required: true }),
+      text(`work${n}-company`, "Company", { required: true }),
+      text(`work${n}-location`, "Location"),
+      el("div", { class: "field" }, current, el("label", { for: `work${n}-current`, style: "display:inline" }, "I currently work here")),
+      dateGroup(`work${n}-from`, "From"),
+      dateGroup(`work${n}-to`, "To"),
+      text(`work${n}-description`, "Role Description", { multiline: true })));
+  });
+
+  let schools = 0;
+  function addEducation() {
+    schools += 1;
+    const n = schools;
+    document.getElementById("education").append(el("div", { class: "entry" },
+      el("h4", null, `Education ${n}`),
+      text(`school${n}`, "School or University", { required: true }),
+      dropdown(`degree${n}`, "Degree", DEGREES),
+      prompt(`study${n}`, "Field of Study", FIELDS_OF_STUDY, false),
+      text(`gpa${n}`, "Overall Result (GPA)")));
+  }
+  addEducation();
+  document.getElementById("add-education").addEventListener("click", addEducation);
+  document.getElementById("skills").append(prompt("skills", "Type to Add Skills", SKILLS, true));
+
+  let sites = 0;
+  document.getElementById("add-website").addEventListener("click", () => {
+    sites += 1;
+    document.getElementById("websites").append(el("div", { class: "entry" }, el("h4", null, `Websites ${sites}`),
+      text(`url${sites}`, "URL")));
+  });
+
+  const resume = document.getElementById("resume-input");
+  const status = document.getElementById("resume-status");
+  resume.addEventListener("change", () => {
+    const name = resume.files[0] ? resume.files[0].name : "";
+    status.replaceChildren(el("div", { class: "error", role: "alert" }, `${name} loading`));
+    setTimeout(() => status.replaceChildren(el("p", { class: "file-name" }, "Successfully Uploaded")), 1500);
+  });
+
+  const relocate = document.getElementById("relocate");
+  const flip = () => { const on = relocate.getAttribute("aria-checked") !== "true";
+                       relocate.setAttribute("aria-checked", String(on)); P.state.relocate = on; };
+  relocate.addEventListener("click", flip);
+  relocate.addEventListener("keydown", (e) => { if (e.key === " ") { e.preventDefault(); flip(); } });
+  document.getElementById("next").addEventListener("click", () => {
+    let note = document.getElementById("practice-next");
+    if (!note) { note = el("p", { id: "practice-next", role: "status" }); document.querySelector(".nav").after(note); }
+    note.textContent = "Page saved (practice).";
+  });
+})();
+</script>
+</body>
+</html>

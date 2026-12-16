@@ -157,6 +157,9 @@ window.JobAppProfile = (() => {
       parts.push(h("p", { class: "step-lead" },
         "No resume yet. Upload a PDF or Word file and the app reads your details from it."));
     }
+    parts.push(h("p", { class: "step-note" },
+      "Put everything in this one: every position, project and skill. Job App fills in forms from it. "
+      + "To send employers shorter resumes for different kinds of jobs, add them in step 4."));
     if (busy) parts.push(statusLine("pen", "Reading your resume", "This usually takes under a minute.", true));
     else if (view.errors.profile) parts.push(statusLine("red", "Problem", view.errors.profile));
     else if (view.errors.resume) parts.push(statusLine("red", "Problem", view.errors.resume));
@@ -174,7 +177,103 @@ window.JobAppProfile = (() => {
           await send("POST", "/api/profile/read");
         },
       }, view.facts ? "Read it again" : "Read my resume")));
-    return step(1, "Your resume", ...parts);
+    return step(1, "Your master resume", ...parts);
+  }
+
+  // ---------- 4. resumes to send ----------
+
+  const sendDrafts = {};   // id -> {name, use_for, base}: what you are typing, kept across refreshes
+
+  function sendDraft(item) {
+    const base = `${item.name}|${item.use_for}`;
+    const draft = sendDrafts[item.id];
+    if (!draft || draft.base !== base) sendDrafts[item.id] = { name: item.name, use_for: item.use_for, base };
+    return sendDrafts[item.id];
+  }
+
+  function uploadTo(method, path, file) {
+    return send(null, null, null, async () => {
+      try {
+        const response = await fetch(`${path}${path.includes("?") ? "&" : "?"}name=${encodeURIComponent(file.name)}`, {
+          method, headers: { "Content-Type": "application/octet-stream" }, body: file,
+        });
+        let data = null;
+        try { data = await response.json(); } catch { /* no body */ }
+        return { ok: response.ok, status: response.status, data };
+      } catch { return { ok: false, status: 0, data: null }; }
+    });
+  }
+
+  function filePicker(onFile) {
+    const { h } = ctx;
+    const input = h("input", { type: "file", accept: ".pdf,.docx", hidden: true });
+    input.addEventListener("change", async () => {
+      const file = input.files[0];
+      input.value = "";
+      if (file) await onFile(file);
+    });
+    return input;
+  }
+
+  function sendRow(item) {
+    const { h, day } = ctx;
+    const draft = sendDraft(item);
+    const path = `/api/profile/resumes/${encodeURIComponent(item.id)}`;
+    const save = async (key) => {
+      if (draft[key] === item[key]) return;
+      const result = await send("PATCH", path, { [key]: draft[key] });
+      if (result.ok) ctx.toast("Saved.");
+    };
+    const name = field(draft, "name", "Name", `send.${item.id}.name`, { placeholder: "Software" });
+    name.classList.add("send-name");
+    name.querySelector("input").addEventListener("change", () => save("name"));
+    const use = field(draft, "use_for", "Use for", `send.${item.id}.use_for`,
+      { placeholder: "software engineering, backend, full-stack, ML infrastructure" });
+    use.classList.add("send-use");
+    use.querySelector("input").addEventListener("change", () => save("use_for"));
+    const replace = filePicker((file) => uploadTo("PUT", path, file));
+    const size = item.bytes < 1024 * 1024 ? `${Math.max(1, Math.round(item.bytes / 1024))} KB`
+      : `${(item.bytes / 1024 / 1024).toFixed(1)} MB`;
+    return h("div", { class: "send-resume", "data-resume": item.id },
+      h("p", { class: "send-file" }, h("b", null, item.file), `  ${size}, added ${day(item.added)}`),
+      h("div", { class: "send-row" }, name, use),
+      h("div", { class: "send-row" },
+        h("label", { class: "tick send-fallback" },
+          h("input", { type: "radio", name: "send-fallback", checked: item.fallback ? true : null,
+                       onchange: () => send("PATCH", path, { fallback: true }) }),
+          "Use when nothing else fits"),
+        replace,
+        h("button", { type: "button", class: "btn", onclick: () => replace.click() }, "Replace file"),
+        h("button", {
+          type: "button", class: "btn btn-plain",
+          onclick: async () => {
+            if (!window.confirm(`Remove the ${item.name} resume? Its file is deleted from Job App's data folder.`)) return;
+            await send("DELETE", path);
+          },
+        }, "Remove")));
+  }
+
+  function sendStep(view) {
+    const { h } = ctx;
+    const resumes = view.send_resumes || [];
+    const add = filePicker((file) => uploadTo("POST", "/api/profile/resumes", file));
+    const parts = [add, h("p", { class: "step-lead" },
+      "Optional. Add the resumes you send to employers, one for each kind of job, such as Software and Hardware. "
+      + "For each application Job App attaches the one whose \u201cUse for\u201d fits the job, and asks you when "
+      + "none clearly does. Your master resume is then never sent.")];
+    if (!resumes.length) {
+      parts.push(h("p", { class: "step-lead" }, "None yet, so your master resume is attached to applications."));
+    }
+    for (const item of resumes) parts.push(sendRow(item));
+    if (resumes.length > 1 && !resumes.some((r) => r.fallback)) {
+      parts.push(statusLine("mark", "No fallback",
+        "When no resume clearly fits a job, Prepare asks you to choose one. Tick \u201cUse when nothing else fits\u201d on one to skip that question."));
+    }
+    parts.push(h("div", { class: "step-actions" }, h("button", {
+      type: "button", class: "btn" + (resumes.length ? "" : " btn-main"), id: "btn-add-send-resume",
+      onclick: () => add.click(),
+    }, resumes.length ? "Add another resume" : "Add a resume")));
+    return step(4, "Resumes to send", ...parts);
   }
 
   // ---------- 2. about you ----------
@@ -404,7 +503,7 @@ window.JobAppProfile = (() => {
       parts.push(h("div", { class: "signin" }, statusLine("done", "All set",
         "Your details and requirements are confirmed. You can change them here at any time.")));
     }
-    parts.push(resumeStep(view, data.agents), aboutStep(view), requirementsStep(view));
+    parts.push(resumeStep(view, data.agents), aboutStep(view), requirementsStep(view), sendStep(view));
     root.replaceChildren(...parts);
 
     if (bind) {

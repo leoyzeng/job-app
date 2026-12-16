@@ -13,10 +13,18 @@ It runs on Windows, macOS and Linux. The agents run on Claude, and each person s
   - Postings are ranked by hard requirements first, then soft preferences, then how well the job fits your resume.
   - The same company comes up again only after four others.
   - The search can also run once a day.
+- **Two kinds of resume.**
+  - Your **master resume** holds everything. Job App reads your details from it and fills forms from them.
+  - **Resumes to send** (optional) are the ones employers get, such as a Software and a Hardware resume, each with a few words on what it is for. For each job, Job App picks the one that fits: from the job title, or when it judges the posting. You can change the pick on any job, and when nothing clearly fits it asks you. Once you add them, the master resume is never sent.
 - **Autofill.**
-  - **Prepare** opens the application in Job App's own browser window, attaches your resume and fills in what your profile and saved answers settle. It leaves the rest for you.
+  - **Prepare** opens the application in Job App's own browser window, attaches the resume chosen for that job and fills in what your profile and saved answers settle. It leaves the rest for you.
+  - It understands each site's controls: dropdowns, search lists (type, press Enter, pick a result, as on Workday), toggles, uploads, and repeated sections. It adds one work-experience or education entry per item in your profile and fills each from it.
+  - When a control can't be operated that way, the agent can fall back to working the page like a person, with screenshots, clicks and keys. This happens only in Job App's own browser tab, never anywhere else on your computer, and code checks every click and keystroke against the same rules.
   - It recognises questions by meaning, so "Are you legally allowed to work here?" gets the answer you gave to "Work authorization".
+  - When a list doesn't offer your answer as written ("Electrical and Computer Engineering" in a list that has "Computer Engineering"), it uses an option you chose for that value before, or, if you allow it, the closest reasonable option. Every such pick is listed for you to check, with the reason.
+  - **How much it decides** is a setting with three levels: *Exact only* (only your profile, resume and saved answers), *Closest match* (also the nearest option in a list), and *Higher autonomy* (also answers that clearly follow from your profile and requirements, and drafted cover letters and written answers).
   - Cover letters and long answers can be drafted from your resume. Every fact in a draft is checked against your resume, and drafts are marked as AI-drafted.
+  - **It learns from what you change.** Each change you make is reviewed before it is saved: an option you picked because the list lacked your value becomes a remembered alternative; a different answer becomes your saved answer and beats the profile next time; a missing job title goes into your profile; a one-off for one job stays with that application. You can see and remove all of it on the Answers screen.
 - **Rules the agent cannot break.** These are enforced in code, not only in its instructions:
   - It never fills passwords, payment details or ID numbers, and never fills or clicks past a sign-in page.
   - Agreements and signatures are left to you.
@@ -129,11 +137,12 @@ Set `JOBAPP_HOME` to use another folder. Settings → **Open my data folder** op
 
 | Inside it | What it holds |
 |---|---|
-| `profile/` | Your resume as you gave it, its text, your confirmed details (`profile.json`), your requirements in your words, and optional `writing_samples/` for the writing agent to match your voice |
+| `profile/` | Your master resume as you gave it, its text, your confirmed details (`profile.json`), your requirements in your words, and optional `writing_samples/` for the writing agent to match your voice |
+| `profile/resumes/`, `profile/resumes.json` | Your resumes to send, under their own file names, with what each is for |
 | `config/settings.json` | Your settings, including the companies you watch |
 | `data/tracker.json` | Every job and its status (the previous version is kept as `.bak`) |
 | `data/answers.json` | Your answers to application questions, learned from what you typed. Edit them on the Answers screen. |
-| `data/applications/<job>/` | One folder per application: each field and where its value came from, drafts, and every step taken |
+| `data/applications/<job>/` | One folder per application: each field and where its value came from, drafts, `events.log` (every action) and `steps.log` (what the agent did and said, for working out why a run went wrong) |
 | `data/search_runs/`, `data/postings/` | What each search looked at, and the postings it listed |
 | `data/browser_profile/` | Job App's browser window's own profile, with the sign-ins and cookies of sites you use in it. Treat it like a password. Your everyday Chrome profile is never touched. |
 | `data/logs/` | `app.log`, `agents.log` (one line per agent run, with no personal content), check reports, and `pip-install.log` |

@@ -73,6 +73,7 @@ def collect(*, settings: Settings, logs: Path, signed_in: Optional[bool], counts
             "browser": settings.browser.mode,
             "channel": settings.browser.channel,
             "pause_after_each_page": settings.pause_after_each_page,
+            "autonomy": settings.autonomy,
             "write_long_answers": settings.write_long_answers,
             "never_click_next": settings.never_click_next,
             "match_questions_by_meaning": settings.match_questions_by_meaning,

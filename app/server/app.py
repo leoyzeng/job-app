@@ -28,8 +28,12 @@ from starlette.staticfiles import StaticFiles
 from ..commands import cmd
 from .. import CHECKPOINT, __version__
 from ..apply.agent import RunLeg
+from ..apply.pick import ResumePicker
 from ..apply.service import ApplicationRefused, ApplicationService
+from ..profile import send
 from ..apply.questions import QuestionMatcher
+from ..apply.choose import OptionChooser
+from ..apply.review import ChangeReviewer
 from ..apply.writer import Writer
 from ..browser.manager import MODES, Browsers, OpenFailed
 from ..forms.practice import STYLES as PRACTICE_STYLES
@@ -38,7 +42,7 @@ from ..core import lifecycle
 from ..core.dedupe import BadUrl, job_id_for, make_dedupe_keys, normalize_url
 from ..core.events import EventBus
 from ..core.lifecycle import NotAllowed
-from ..core.models import Details, Job, Source, Status
+from ..core.models import Details, Job, ResumeChoice, Source, Status
 from ..core.settings import BadSettings, load_settings, update_settings
 from ..core.store import DuplicateJob, TrackerStore, TrackerUnreadable
 from ..core.ranking import order_new
@@ -233,6 +237,12 @@ def _real_agents(paths: Paths):
 
     async def ask(*, name: str, instructions: str, prompt: str, schema: dict):
         settings = load_settings(paths.settings)
+        if name in ("option_chooser", "change_reviewer"):
+            # Small, frequent judgements: the search model, short and cheap.
+            return await ask_structured(
+                paths, settings, name=name, instructions=instructions, prompt=prompt, schema=schema,
+                model=settings.models.search, timeout=120, max_turns=2, max_budget_usd=0.15, fallback=True,
+            )
         if name == "question_matcher":
             return await ask_structured(
                 paths, settings, name=name, instructions=instructions, prompt=prompt, schema=schema,
@@ -296,11 +306,15 @@ def create_app(
 
         apply_agent = real_application_agent(paths, lambda: load_settings(paths.settings))
     applications = ApplicationService(paths, store, bus, browsers, profile, apply_agent, writer=Writer(paths, ask),
-                                      usage=usage, matcher=QuestionMatcher(paths, ask))
+                                      usage=usage, matcher=QuestionMatcher(paths, ask),
+                                      chooser=OptionChooser(paths, ask), reviewer=ChangeReviewer(paths, ask))
     applications.startup()
+    # Which of your resumes to send goes with an application, when the job title does not settle it.
+    picker = ResumePicker(paths, ask)
 
-    def job_view(job: Job) -> dict:
+    def job_view(job: Job, resumes: Optional[list] = None) -> dict:
         data = job.to_json()
+        data["will_send"] = send.will_send(paths.profile, job, send.load(paths.profile) if resumes is None else resumes)
         data["group"] = lifecycle.group_of(job)
         data["status_since"] = job.status_since
         actions = {}
@@ -324,6 +338,7 @@ def create_app(
 
     def state_view() -> dict:
         jobs = store.all_jobs()
+        resumes_now = send.load(paths.profile)
         settings_now = load_settings(paths.settings)
         # The New tab's order: hard requirements, then soft preferences, then resume match, companies spread out.
         ranked = order_new([j for j in jobs if lifecycle.group_of(j) == "new"],
@@ -352,7 +367,7 @@ def create_app(
                 "data_folder": str(paths.root),
                 "commands": {name: cmd(name) for name in ("run", "signin", "check", "setup", "forget")},
             },
-            "jobs": [{**job_view(job), "rank": rank.get(job.id)} for job in jobs],
+            "jobs": [{**job_view(job, resumes_now), "rank": rank.get(job.id)} for job in jobs],
             "counts": counts,
             "settings": settings_now.model_dump(mode="json"),
             "profile": profile.view(),
@@ -361,7 +376,8 @@ def create_app(
             "search": searcher.view(),
             "practice": practice.view(),
             "watchlist": searcher.boards_view(),
-            "answers": {"count": len(applications.answers.all())},
+            "answers": {"count": len(applications.answers.all())
+                        + sum(len(e.alternatives) for e in applications.chooser_alternates().all())},
             "usage": usage.view(),
             "schedule": daily.view(),
             "notices": notices,
@@ -503,6 +519,69 @@ def create_app(
         return JSONResponse({"job": job_view(job), "read": posting is not None, "read_note": read_note,
                              "judging": judging}, status_code=201)
 
+    async def choose_resume(job_id: str) -> None:
+        """Before Prepare: settle which resume to send, asking the picker agent if the title does not."""
+        job = store.get(job_id)
+        if not send.load(paths.profile):
+            return
+        chosen = await picker.choose(job)
+        if chosen is not None and send.remember(job, chosen):
+            store.update(job)
+
+    async def set_job_resume(request: Request):
+        """Your choice of resume to send for one job. An empty id goes back to choosing automatically."""
+        job_id = request.path_params["job_id"]
+        body = await read_body(request)
+        resume_id = str((body or {}).get("resume_id") or "") if isinstance(body, dict) else ""
+        try:
+            job = store.get(job_id)
+        except KeyError:
+            return problem(404, "unknown_job", "That job is no longer in the tracker.")
+        if resume_id and send.get(paths.profile, resume_id) is None:
+            return problem(422, "invalid", "That resume is no longer in your list.")
+        job.resume_choice = ResumeChoice(resume_id=resume_id, by="you", reason="You chose it.") if resume_id else None
+        store.update(job)
+        bus.publish("jobs_changed", job_id=job.id)
+        return JSONResponse({"job": job_view(job)})
+
+    async def add_send_resume(request: Request):
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_BYTES:
+            return problem(413, "too_large", "That file is larger than 10 MB. Export a smaller copy and try again.")
+        data = await request.body()
+        try:
+            await asyncio.to_thread(send.add, paths.profile, request.query_params.get("name", ""), data)
+        except BadResume as exc:
+            return problem(422, "invalid", str(exc))
+        bus.publish("profile_changed")
+        return done()
+
+    async def change_send_resume(request: Request):
+        resume_id = request.path_params["resume_id"]
+        try:
+            if request.method == "DELETE":
+                send.remove(paths.profile, resume_id)
+            elif request.method == "PUT":  # a new file for the same resume
+                declared = request.headers.get("content-length", "")
+                if declared.isdigit() and int(declared) > MAX_BYTES:
+                    return problem(413, "too_large", "That file is larger than 10 MB.")
+                data = await request.body()
+                await asyncio.to_thread(send.replace_file, paths.profile, resume_id,
+                                        request.query_params.get("name", ""), data)
+            else:
+                body = await read_body(request)
+                if not isinstance(body, dict):
+                    return problem(422, "invalid", "Nothing to change.")
+                send.update(paths.profile, resume_id, name=body.get("name"), use_for=body.get("use_for"),
+                            fallback=body.get("fallback") if isinstance(body.get("fallback"), bool) else None)
+        except KeyError:
+            return problem(404, "unknown_resume", "That resume is no longer in your list.")
+        except (BadResume, ValueError) as exc:
+            return problem(422, "invalid", str(exc))
+        bus.publish("profile_changed")
+        bus.publish("jobs_changed")
+        return done()
+
     async def job_action(request: Request):
         job_id = request.path_params["job_id"]
         action = request.path_params["action"]
@@ -514,6 +593,7 @@ def create_app(
             return problem(409, "not_built", not_built["autofill"])
         try:
             if action == "prepare":
+                await choose_resume(job_id)
                 job = applications.prepare(job_id)
             elif action == "continue":
                 job = applications.continue_(job_id)
@@ -567,7 +647,19 @@ def create_app(
     # --- your saved answers ---------------------------------------------------------------
 
     async def list_answers(request: Request):
-        return JSONResponse({"answers": [a.model_dump(mode="json") for a in applications.answers.all()]})
+        return JSONResponse({"answers": [a.model_dump(mode="json") for a in applications.answers.all()],
+                             "alternatives": applications.chooser_alternates().view()})
+
+    async def delete_alternative(request: Request):
+        body = await read_body(request)
+        value = body.get("value") if isinstance(body, dict) else None
+        option = body.get("option") if isinstance(body, dict) else None
+        if not isinstance(value, str) or not isinstance(option, str):
+            return problem(422, "invalid", "Say which alternative to remove.")
+        if not applications.chooser_alternates().remove(value, option):
+            return problem(404, "unknown_alternative", "That alternative is no longer saved.")
+        bus.publish("answers_changed")
+        return JSONResponse({"deleted": True})
 
     async def edit_answer(request: Request):
         body = await read_body(request)
@@ -793,8 +885,10 @@ def create_app(
         Route("/api/jobs/{job_id}/open", open_posting, methods=["POST"]),
         Route("/api/jobs/{job_id}/application", application_details),
         Route("/api/jobs/{job_id}/drafts/{name}", draft_file),
+        Route("/api/jobs/{job_id}/resume", set_job_resume, methods=["PUT"]),
         Route("/api/browser/current", current_page),
         Route("/api/answers", list_answers),
+        Route("/api/alternatives", delete_alternative, methods=["DELETE"]),
         Route("/api/answers/{answer_id}", edit_answer, methods=["PUT"]),
         Route("/api/answers/{answer_id}", delete_answer, methods=["DELETE"]),
         Route("/api/jobs/{job_id}/{action}", job_action, methods=["POST"]),
@@ -806,6 +900,8 @@ def create_app(
         Route("/api/practice/check", check_practice, methods=["POST"]),
         Route("/api/profile/resume", put_resume, methods=["PUT"]),
         Route("/api/profile/read", read_resume, methods=["POST"]),
+        Route("/api/profile/resumes", add_send_resume, methods=["POST"]),
+        Route("/api/profile/resumes/{resume_id}", change_send_resume, methods=["PUT", "PATCH", "DELETE"]),
         Route("/api/profile/facts", put_facts, methods=["PUT"]),
         Route("/api/requirements", put_requirements, methods=["PUT"]),
         Route("/api/requirements/read", read_requirements_again, methods=["POST"]),

@@ -30,6 +30,7 @@ from .models import (
 from .requirements import (
     BadRequirements, clean_lines, fingerprint, norm, read_requirements, reconcile, write_requirements,
 )
+from . import send as send_resumes
 from .resume import BadResume, ResumeText, current_resume, extract_text, file_sha256, save_upload, write_resume_text
 
 log = logging.getLogger("jobapp.profile")
@@ -50,6 +51,26 @@ def load_instructions(paths: Paths, name: str) -> str:
 
 def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def fill_gaps(facts: Facts, text: str) -> list[ToConfirm]:
+    """Job titles the reading left out: taken from the employer's line of the resume where it has one, and
+    put in front of you either way. A position with no title fills in badly on every application."""
+    from ..apply.entries import title_from_resume  # here, to keep the profile package free of apply at import
+
+    found: list[ToConfirm] = []
+    for i, job in enumerate(facts.experience):
+        if job.title.strip() or not job.employer.strip():
+            continue
+        title = title_from_resume(text, job.employer, job.location)
+        if title:
+            job.title = title
+            found.append(ToConfirm(field=f"experience.{i}.title",
+                                   question=f'Your job title at {job.employer} was read as "{title}". Is it right?'))
+        else:
+            found.append(ToConfirm(field=f"experience.{i}.title",
+                                   question=f"Your job title at {job.employer} is missing. Add it."))
+    return found
 
 
 def not_in_resume(facts: Facts, resume: ResumeText) -> list[ToConfirm]:
@@ -166,8 +187,15 @@ class ProfileService:
         reading_stale = bool(reading and reading.source_sha256 != fingerprint(hard, soft))
         return {
             "resume": resume_info,
+            "send_resumes": send_resumes.view(self.paths.profile),
             "facts": profile.facts.model_dump(mode="json") if profile else None,
-            "to_confirm": [item.model_dump() for item in profile.to_confirm] if profile else [],
+            "to_confirm": ([item.model_dump() for item in profile.to_confirm]
+                           + [{"field": f"experience.{i}.title",
+                               "question": f"Your job title at {job.employer} is missing. Add it: applications ask for it."}
+                              for i, job in enumerate(profile.facts.experience)
+                              if job.employer.strip() and not job.title.strip()
+                              and not any(q.field == f"experience.{i}.title" for q in profile.to_confirm)])
+                          if profile else [],
             "read_at": profile.source.read_at if profile else "",
             "confirmed": bool(profile and profile.confirmed),
             "confirmed_at": profile.confirmed_at if profile else None,
@@ -280,7 +308,8 @@ class ProfileService:
         self.signed_in = True
         out = BuilderOutput.model_validate(reply.data)
         facts = Facts.model_validate(out.model_dump(exclude={"to_confirm"}))
-        questions = [q for q in out.to_confirm if q.question] + not_in_resume(facts, extracted)
+        gaps = fill_gaps(facts, extracted.text)
+        questions = [q for q in out.to_confirm if q.question] + gaps + not_in_resume(facts, extracted)
         profile = ProfileFile(
             source=ResumeSource(file=resume.name, sha256=file_sha256(resume), read_at=now_iso()),
             confirmed=False,
@@ -290,6 +319,24 @@ class ProfileService:
         write_json_atomic(self._profile_path, profile.model_dump(mode="json"))
         log.info("Profile read from %s: %d education, %d experience, %d questions",
                  resume.name, len(facts.education), len(facts.experience), len(questions))
+
+    def fill_entry(self, kind: str, index: int, attr: str, value: str) -> bool:
+        """Fill in one detail of a position or school your profile has no value for (learned from what you
+        typed on a form). Never changes a value that is there. Returns whether it was filled."""
+        allowed = {"experience": {"title", "employer", "location"}, "education": {"school", "degree", "field", "gpa"}}
+        value = " ".join(str(value or "").split())[:200]
+        if kind not in allowed or attr not in allowed[kind] or not value:
+            return False
+        profile = self.load_profile()
+        if profile is None:
+            return False
+        items = profile.facts.experience if kind == "experience" else profile.facts.education
+        if not 0 <= index < len(items) or str(getattr(items[index], attr, "") or "").strip():
+            return False
+        setattr(items[index], attr, value)
+        write_json_atomic(self._profile_path, profile.model_dump(mode="json"))
+        log.info("Profile: filled %s %d %s from what you typed on a form.", kind, index + 1, attr)
+        return True
 
     def save_facts(self, raw: Any) -> ProfileFile:
         """Save the details as you edited them, and mark them confirmed."""

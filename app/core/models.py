@@ -86,9 +86,18 @@ class HistoryEntry(_Open):
 
 class ApplicationRef(_Open):
     folder: str = ""
+    resume_sent: str = ""       # the file name of the resume attached, kept after "Mark as applied"
     page: Optional[int] = None
     pages_total: Optional[int] = None
     cost_usd: float = 0.0
+
+
+class ResumeChoice(_Open):
+    """Which of your resumes to send goes with this job, and who chose it (see app/profile/send.py)."""
+    resume_id: str
+    by: str = "you"          # you, search (the judge), title, agent, fallback
+    reason: str = ""
+    at: str = Field(default_factory=now_iso)
 
 
 class Job(_Open):
@@ -109,6 +118,7 @@ class Job(_Open):
     status_detail: StatusDetail = Field(default_factory=StatusDetail)
     history: list[HistoryEntry] = Field(default_factory=list)
     application: ApplicationRef = Field(default_factory=ApplicationRef)
+    resume_choice: Optional[ResumeChoice] = None
 
     def to_json(self) -> dict:
         return self.model_dump(mode="json", by_alias=True)
@@ -163,7 +173,13 @@ class AuthSettings(_Strict):
 
 class Settings(_Strict):
     pause_after_each_page: bool = False
-    write_long_answers: bool = True
+    # How much the agents may decide on their own (sensitive questions always need your own saved answer):
+    # "exact": only exact values from your profile and saved answers;
+    # "close": also the closest option when a list does not offer your exact answer ("closest match");
+    # "high":  also answers that clearly follow from your profile, resume and requirements, and drafted
+    #          cover letters and written answers.
+    autonomy: Literal["exact", "close", "high"] = "high"
+    write_long_answers: bool = True     # kept for older settings files; drafting needs autonomy "high" too
     # Job App never clicks Next, Continue, Review, Apply or any button that moves to another page.
     never_click_next: bool = False
     # Recognise application questions by meaning (a question matcher agent), not only by wording.
@@ -178,3 +194,13 @@ class Settings(_Strict):
     search: SearchSettings = Field(default_factory=SearchSettings)
     max_parallel_applications: int = Field(default=1, ge=1, le=4)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+
+    @property
+    def drafts_answers(self) -> bool:
+        """Cover letters and written answers are drafted only with the highest autonomy."""
+        return self.autonomy == "high" and self.write_long_answers
+
+    @property
+    def close_matches(self) -> bool:
+        return self.autonomy in ("close", "high")
+

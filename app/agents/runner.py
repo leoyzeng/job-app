@@ -161,6 +161,9 @@ async def _collect(prompt: str, options, reply: AgentReply) -> None:
             for block in message.content:
                 if isinstance(block, TextBlock):
                     reply.text += block.text
+                    on_text = getattr(options, "_jobapp_on_text", None)
+                    if on_text is not None:
+                        on_text(block.text)
                 elif isinstance(block, ToolUseBlock):
                     reply.tools_called.append(block.name)
         elif isinstance(message, ResultMessage):

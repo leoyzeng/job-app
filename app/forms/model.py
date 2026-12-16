@@ -7,10 +7,11 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field as F, PrivateAttr
 
 # Field kinds: text, email, tel, url, number, date, month, time, password, textarea,
-# select, multiselect, radio, checkbox, checkbox_group, file, combobox, choice.
+# select, multiselect, radio, checkbox, checkbox_group, file, combobox, choice, search_select
+# (a box you type into and then pick results from, such as Workday's "prompt" fields; its value is a list).
 TEXT_KINDS = {"text", "email", "tel", "url", "number", "date", "month", "time", "password", "textarea"}
 ONE_OF_KINDS = {"select", "radio", "combobox", "choice"}
-MANY_OF_KINDS = {"multiselect", "checkbox_group"}
+MANY_OF_KINDS = {"multiselect", "checkbox_group", "search_select"}
 
 
 class Field(BaseModel):
@@ -58,6 +59,7 @@ class Button(BaseModel):
     automation_id: str = ""
     href: str = ""
     in_form: bool = False
+    section: str = ""           # the heading the button sits under, e.g. "Work Experience"
     frame: str = "main"
     role: str = "other"         # submit, next, back, open_application, add, upload, other
 
@@ -74,6 +76,9 @@ class Reading(BaseModel):
     progress: str = ""
     captcha: bool = False
     frames: list[str] = F(default_factory=list)
+    # Controls on the page that the form engine does not know how to operate (sliders, switches,
+    # editable areas without a text-box role...): {role, text, section, visible}. The agent's screen tools can.
+    others: list[dict] = F(default_factory=list)
     _frames: dict = PrivateAttr(default_factory=dict)   # frame key -> Playwright Frame, for the filler
 
     def field(self, key: str) -> Optional[Field]:

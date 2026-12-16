@@ -53,6 +53,7 @@ EVAL_SCHEMA = _object({"results": {"type": "array", "items": _object({
         "preference": _STR, "result": {"type": "string", "enum": ["met", "not_met", "unknown"]}, "evidence": _STR})},
     "resume": _object({"level": {"type": "string", "enum": ["strong", "some", "little", "none"]},
                        "skills": _STRS, "similar_experience": _STR}),
+    "send_resume": _object({"id": _STR, "why": _STR}),
     "concerns": _STRS,
     "summary": _STR, "closed": {"type": "boolean"}, "scam_signs": _STRS,
 })}})
@@ -155,6 +156,8 @@ class Verdict(BaseModel):
     resume_skills: list[str] = Field(default_factory=list)
     resume_note: str = ""
     resume_score: Optional[int] = None
+    send_resume_id: str = ""      # which of your resumes to send fits this job ("" if none clearly does)
+    send_resume_why: str = ""
     concerns: list[str] = Field(default_factory=list)
     summary: str = ""
     closed: bool = False
@@ -187,7 +190,7 @@ def verified_skills(claimed: Any, profile_skills: list[str], posting_text: str) 
 
 
 def clean_verdict(raw: Any, reading: SearchReading, *, posting_text: str = "",
-                  profile_skills: Optional[list[str]] = None) -> Verdict:
+                  profile_skills: Optional[list[str]] = None, resume_ids: Optional[list[str]] = None) -> Verdict:
     """Match the agent's verdict to the user's own requirement lines, one each, in order.
 
     Soft preferences are scored here, from the agent's met / not met per line and your weights.
@@ -246,6 +249,11 @@ def clean_verdict(raw: Any, reading: SearchReading, *, posting_text: str = "",
         skills = verified_skills(resume.get("skills"), profile_skills, posting_text)
         note = clip(" ".join(str(resume.get("similar_experience") or "").split()), 200) if level != "none" else ""
         rscore = resume_score(level, len(skills))
+    send_id, send_why = "", ""
+    pick = raw.get("send_resume") if isinstance(raw.get("send_resume"), dict) else {}
+    if resume_ids and str(pick.get("id") or "") in resume_ids:
+        send_id = str(pick["id"])
+        send_why = clip(" ".join(str(pick.get("why") or "").split()), 200)
     return Verdict(
         hard=hard,
         soft=soft,
@@ -257,6 +265,8 @@ def clean_verdict(raw: Any, reading: SearchReading, *, posting_text: str = "",
         resume_skills=skills,
         resume_note=note,
         resume_score=rscore,
+        send_resume_id=send_id,
+        send_resume_why=send_why,
         concerns=_words(raw.get("concerns"), 8, lower=False, length=160),
         summary=clip(" ".join(str(raw.get("summary") or "").split()), 700),
         closed=raw.get("closed") is True,
@@ -283,15 +293,22 @@ def posting_for_agent(key: str, posting: Posting, limit: int = 7000) -> dict:
 
 
 async def evaluate(ask: AskFn, paths: Paths, reading: SearchReading, profile: dict,
-                   items: list[tuple[str, Posting]], *, resume: Optional[dict] = None
-                   ) -> tuple[dict[str, Verdict], AgentReply]:
-    """Judge postings. With ``resume`` (skills, positions, projects) each also gets a resume match."""
+                   items: list[tuple[str, Posting]], *, resume: Optional[dict] = None,
+                   send_resumes: Optional[list[dict]] = None) -> tuple[dict[str, Verdict], AgentReply]:
+    """Judge postings. With ``resume`` (skills, positions, projects) each also gets a resume match.
+
+    With ``send_resumes`` (two or more of your resumes to send: id, name, use_for), each also gets
+    the one to send, when one clearly fits.
+    """
     request = {
         **_requirements(reading), "profile": profile, "today": date.today().isoformat(),
         "postings": [posting_for_agent(key, posting) for key, posting in items],
     }
     if resume:
         request["resume"] = resume
+    ids = [r["id"] for r in send_resumes or []] if send_resumes and len(send_resumes) > 1 else []
+    if ids:
+        request["resumes_to_send"] = send_resumes
     reply = await ask(name="fit_evaluator", instructions=load_instructions(paths, "fit_evaluator"),
                       prompt=json.dumps(request, indent=1, ensure_ascii=False), schema=EVAL_SCHEMA)
     results = (reply.data or {}).get("results") if isinstance(reply.data, dict) else None
@@ -301,7 +318,8 @@ async def evaluate(ask: AskFn, paths: Paths, reading: SearchReading, profile: di
         if key in dict(items) and key not in verdicts:
             posting = dict(items)[key]
             verdicts[key] = clean_verdict(raw, reading, posting_text=f"{posting.title}\n{posting.description}",
-                                          profile_skills=(resume or {}).get("skills") if resume else None)
+                                          profile_skills=(resume or {}).get("skills") if resume else None,
+                                          resume_ids=ids)
     return verdicts, reply
 
 
@@ -358,3 +376,13 @@ def real_web_agent(paths: Paths, load_settings: Callable[[], Settings]) -> WebAg
         )
 
     return run
+
+
+def resume_choice_from(verdict: Verdict):
+    """The judge's pick of resume to send, for a job's resume_choice, or None."""
+    if not verdict.send_resume_id:
+        return None
+    from ..core.models import ResumeChoice
+
+    return ResumeChoice(resume_id=verdict.send_resume_id, by="search",
+                        reason=verdict.send_resume_why or "Chosen when the posting was judged.")

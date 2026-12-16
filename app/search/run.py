@@ -36,8 +36,8 @@ from ..core.store import DuplicateJob, TrackerStore
 from ..paths import Paths
 from ..profile.models import SearchReading
 from . import filters, pages
-from .agents import (AskFn, Verdict, WebAgentFn, evaluate, make_plan, match_fields, reading_fingerprint, simple_plan,
-                     web_search)
+from .agents import (AskFn, Verdict, WebAgentFn, evaluate, make_plan, match_fields, reading_fingerprint,
+                     resume_choice_from, simple_plan, web_search)
 from .boards import BoardStore, look_up_many, same_company
 from .http import FetchError, Web
 from .models import PlanFile, Posting, SearchPlan, SeenEntry, SeenFile
@@ -133,6 +133,7 @@ class SearchContext:
     reading: SearchReading
     profile: dict
     resume: Optional[dict] = None       # skills, positions, projects: only when resume match is on
+    send_resumes: Optional[list] = None  # your resumes to send (id, name, use_for), so the judge can pick one
 
 
 def legit_note(posting: Posting) -> tuple[str, str]:
@@ -494,6 +495,7 @@ class SearchRun:
                 checked_at=now_iso(),
             ),
             dedupe_keys=make_dedupe_keys(posting.url, posting.company, posting.title, posting.location),
+            resume_choice=resume_choice_from(verdict),
         )
         try:
             job = self.ctx.tracker.add(job)
@@ -548,7 +550,7 @@ class SearchRun:
             try:
                 verdicts, reply = await evaluate(self.ctx.ask, self.ctx.paths, self.ctx.reading, self.ctx.profile,
                                                  [(key, posting) for key, posting, _ in batch],
-                                                 resume=self.ctx.resume)
+                                                 resume=self.ctx.resume, send_resumes=self.ctx.send_resumes)
             except AgentError as exc:
                 self._agent("fit_evaluator", None, ok=False, error=exc.kind, seconds=time.monotonic() - started)
                 if exc.kind in ("not_signed_in", "limit"):

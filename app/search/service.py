@@ -18,9 +18,10 @@ from ..core.models import HardResult, Match, Settings, now_iso
 from ..core.settings import load_settings
 from ..core.store import TrackerStore
 from ..paths import Paths
+from ..profile import send
 from ..profile.service import ProfileService
 from . import pages, sources
-from .agents import AskFn, WebAgentFn, evaluate, match_fields
+from .agents import AskFn, WebAgentFn, evaluate, match_fields, resume_choice_from
 from .boards import BoardStore
 from .http import FetchError, Web
 from .models import Posting
@@ -128,6 +129,7 @@ class SearchService:
             headless=self.headless_factory(settings) if self.headless_factory else None,
             settings=settings, reading=reading, profile=self.profile.profile_context(),
             resume=(self.profile.resume_context() or None) if settings.search.resume_match else None,
+            send_resumes=send.for_agent(send.load(self.paths.profile)),
         )
         run = SearchRun(context, run_id)
         self.current = run
@@ -209,7 +211,8 @@ class SearchService:
                 use_resume = load_settings(self.paths.settings).search.resume_match
                 verdicts, _reply = await evaluate(self.ask, self.paths, reading, self.profile.profile_context(),
                                                   [("p1", posting)],
-                                                  resume=(self.profile.resume_context() or None) if use_resume else None)
+                                                  resume=(self.profile.resume_context() or None) if use_resume else None,
+                                                  send_resumes=send.for_agent(send.load(self.paths.profile)))
                 verdict = verdicts.get("p1")
                 if verdict is None:
                     return
@@ -226,6 +229,9 @@ class SearchService:
                 )
                 if not keep_summary and verdict.summary:
                     job.description_summary = verdict.summary
+                picked = resume_choice_from(verdict)
+                if picked is not None and (job.resume_choice is None or job.resume_choice.by != "you"):
+                    job.resume_choice = picked
                 self.tracker.update(job)
                 log.info("Judged %s added by link in %.1fs", job_id, time.monotonic() - started)
             except AgentError as exc:

@@ -39,6 +39,7 @@ JOBAPP_HOME=/tmp/jobapp-dev ./jobapp.sh demo
 
 ## Rules for changes
 
+- Practice forms in `ui/practice/` copy real applicant systems (Greenhouse, Lever, Ashby, Workday, and Workday's My Experience page). When a real site breaks something, add what it does to a practice form first, then fix it.
 - Safety rules belong in code (`app/apply/tools.py`, `app/forms/`), not only in prompts. Add a test for each one.
 - Nothing personal in the repository: no real resumes, answers, names or links to filled-in forms. The tests use the made-up "Sam Rivera".
 - Keep messages to the user plain and specific: say what happened and what to do next.

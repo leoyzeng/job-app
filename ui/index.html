@@ -128,14 +128,30 @@
       </span>
     </label>
 
-    <label class="switch-row">
-      <input type="checkbox" role="switch" id="set-write" data-setting="write_long_answers">
-      <span class="switch" aria-hidden="true"></span>
-      <span class="switch-text">
-        <span class="switch-title">Write cover letters and long answers</span>
-        <span class="switch-help">The agent drafts long written answers in your voice, using only facts from your resume. When this is off, those fields are left for you.</span>
-      </span>
-    </label>
+    <fieldset class="choice" id="set-autonomy">
+      <legend class="setting-group-sub">How much the agents decide for you</legend>
+      <label class="choice-row">
+        <input type="radio" name="autonomy" value="exact">
+        <span class="switch-text">
+          <span class="switch-title">Exact only</span>
+          <span class="switch-help">Only your own information: your profile, resume and saved answers. If a list doesn't offer your answer, it's left for you (unless you've chosen an alternative for it before).</span>
+        </span>
+      </label>
+      <label class="choice-row">
+        <input type="radio" name="autonomy" value="close">
+        <span class="switch-text">
+          <span class="switch-title">Closest match</span>
+          <span class="switch-help">As above, and when a list doesn't offer your answer, the closest reasonable option is chosen, such as Computer Engineering for Electrical and Computer Engineering. Each one is listed for you to check.</span>
+        </span>
+      </label>
+      <label class="choice-row">
+        <input type="radio" name="autonomy" value="high">
+        <span class="switch-text">
+          <span class="switch-title">Higher autonomy</span>
+          <span class="switch-help">As above, and the agents also answer what clearly follows from your profile and requirements, and draft cover letters and short written answers in your voice. Sensitive questions still only ever get your own saved answers.</span>
+        </span>
+      </label>
+    </fieldset>
 
     <label class="switch-row">
       <input type="checkbox" role="switch" id="set-never-next" data-setting="never_click_next">

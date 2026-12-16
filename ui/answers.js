@@ -8,6 +8,7 @@ window.JobAppAnswers = (() => {
 
   let ctx = null;          // { h, api, refresh, toast, day, getState }
   let answers = null;      // the list from /api/answers, null until loaded
+  let alternatives = [];   // values you chose an option for when a list lacked them
   let loading = false;
   let count = null;        // answers.count from the last state, to know when to reload
   let filter = "";
@@ -23,6 +24,7 @@ window.JobAppAnswers = (() => {
     loading = false;
     if (result.ok) {
       answers = result.data.answers;
+      alternatives = result.data.alternatives || [];
       if (ctx.getState().view === "answers") draw();
     }
   }
@@ -76,6 +78,54 @@ window.JobAppAnswers = (() => {
     answers = answers.filter((a) => a.id !== answer.id);
     ctx.toast("Deleted. The agent will ask you again next time.");
     draw();
+  }
+
+  async function removeAlternative(value, option) {
+    const id = `${value}\u0000${option}`;
+    if (!confirming.has(id)) {
+      confirming.add(id);
+      draw();
+      return;
+    }
+    confirming.delete(id);
+    const result = await ctx.api("DELETE", "/api/alternatives", { value, option });
+    if (!result.ok) {
+      ctx.toast((result.data && result.data.message) || "That alternative could not be removed.");
+      return;
+    }
+    for (const entry of alternatives) {
+      if (entry.value === value) entry.alternatives = entry.alternatives.filter((a) => a.option !== option);
+    }
+    alternatives = alternatives.filter((entry) => entry.alternatives.length > 0);
+    ctx.toast("Removed. Next time that list lacks your answer, it is chosen again by your autonomy setting.");
+    draw();
+  }
+
+  function alternativesGroup(wanted) {
+    const { h } = ctx;
+    const rows = [];
+    for (const entry of alternatives) {
+      for (const alt of entry.alternatives) {
+        const text = `${entry.value} ${alt.option} ${entry.topic}`.toLowerCase();
+        if (wanted && !text.includes(wanted)) continue;
+        const id = `${entry.value}\u0000${alt.option}`;
+        const meta = [entry.topic ? `for ${entry.topic}` : "",
+          alt.times > 1 ? `chosen ${alt.times} times` : "",
+          (alt.sites || []).length ? `on ${alt.sites.slice(-3).join(", ")}` : ""].filter(Boolean).join(", ");
+        rows.push(h("li", { class: "answer alternative" },
+          h("p", { class: "answer-q" }, h("b", null, alt.option), " for your ", h("b", null, entry.value)),
+          meta && h("p", { class: "answer-meta" }, meta),
+          h("div", { class: "answer-controls" }, h("span", { class: "answer-buttons" },
+            h("button", { type: "button", class: "btn" + (confirming.has(id) ? " btn-danger" : " btn-plain"),
+              onclick: () => removeAlternative(entry.value, alt.option) },
+              confirming.has(id) ? "Click again to remove" : "Remove")))));
+      }
+    }
+    return rows.length > 0 && h("div", { class: "group" },
+      h("h3", { class: "group-title" }, "Alternatives you chose"),
+      h("p", { class: "step-note" }, "When a list did not offer your answer as written and you chose an option instead, "
+        + "that choice is remembered for the same value and used first next time, whatever your autonomy setting."),
+      h("ul", { class: "answers" }, rows));
   }
 
   function card(answer) {
@@ -161,7 +211,7 @@ window.JobAppAnswers = (() => {
       h("p", { class: "step-lead" }, "When you fill or change a field in an application and click Continue or Mark as applied, "
         + "your answer is saved here. The agent is offered it the next time the same question comes up. "
         + "Correct one here and the agent uses the correction from then on."),
-      answers.length === 0
+      answers.length === 0 && alternatives.length === 0
         ? h("div", { class: "empty" }, h("h2", null, "No saved answers yet"),
             h("p", null, "Prepare an application, answer what the agent left for you, and click Continue."))
         : h("div", null, search,
@@ -169,6 +219,7 @@ window.JobAppAnswers = (() => {
             group("Sensitive answers", "Work authorization, sponsorship, pay, demographics and the like. These are only "
               + "ever filled with exactly what you gave, for the same question.", sensitive),
             group("Answers the agent can reuse", "", general),
+            alternativesGroup(wanted),
             group("Written for one job", "Kept as samples of your writing for cover letters and long answers. "
               + "They are not filled into other applications.", specific))));
     if (focusId) {

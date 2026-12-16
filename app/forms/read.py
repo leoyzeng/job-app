@@ -51,6 +51,7 @@ async def read_page(page) -> Reading:
         reading.fields.extend(Field.model_validate(f) for f in data.get("fields", []))
         reading.buttons.extend(Button.model_validate(b) for b in data.get("buttons", []))
         reading.headings.extend(h for h in data.get("headings", []) if h not in reading.headings)
+        reading.others.extend(data.get("others", []))
         reading.captcha = reading.captcha or bool(data.get("captcha"))
     classify(reading)
     # Passwords, payment details and ID numbers are only ever yours: what you typed into them is not

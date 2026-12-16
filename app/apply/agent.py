@@ -79,9 +79,28 @@ TOOL_SPECS = [
      {"type": "object", "properties": {"label": {"type": "string"}, "reason": {"type": "string"},
                                        "required": {"type": "boolean"}, "id": {"type": "string"}},
       "required": ["label", "reason"]}),
-    ("screenshot", "A picture of the visible part of the page.", {"type": "object", "properties": {}}),
+    ("screenshot", "A picture of the visible part of the page (only the page in Job App's browser tab). Its pixels "
+                   "are the coordinates screen_click takes.", {"type": "object", "properties": {}}),
     ("inspect_element", "The HTML around one field or button, when get_page is not enough.",
      {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+    ("screen_click", "FALLBACK ONLY. Click a point of the latest screenshot, like a mouse. For controls the other tools "
+                     "cannot operate, or that failed with them in this leg. Code checks what is under the point first.",
+     {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"},
+                                       "why": {"type": "string", "description": "What you are clicking and why."}},
+      "required": ["x", "y", "why"]}),
+    ("screen_type", "FALLBACK ONLY. Type text into the field that has the focus (click it first with screen_click). "
+                    "Short text from the user's profile, resume or saved answers only.",
+     {"type": "object", "properties": {"text": {"type": "string"},
+                                       "source": {"type": "string", "enum": ["profile", "resume", "saved_answer",
+                                                                             "inferred"]},
+                                       "why": {"type": "string"}},
+      "required": ["text", "source", "why"]}),
+    ("screen_key", "FALLBACK ONLY. Press one key: Tab, Shift+Tab, Enter (only in search lists and dropdowns), Escape, "
+                   "arrows, Backspace, Delete, Space, Home, End, PageUp, PageDown.",
+     {"type": "object", "properties": {"key": {"type": "string"}, "why": {"type": "string"}},
+      "required": ["key", "why"]}),
+    ("screen_scroll", "Scroll the page by dy pixels (negative is up), to bring something into view for a screenshot.",
+     {"type": "object", "properties": {"dy": {"type": "number"}, "dx": {"type": "number"}}, "required": ["dy"]}),
     ("save_site_note", "Remember something about how this site's form behaves, for next time.",
      {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}),
     ("end_leg", "Finish this leg with an outcome and a two-to-four sentence summary for the user.",
@@ -100,27 +119,64 @@ def instructions(paths: Paths) -> str:
             "and finish by calling end_leg.\n\n" + own)
 
 
+def step_note(name: str, args: dict) -> str:
+    """One line for steps.log: the tool and what it was aimed at, never the values typed."""
+    args = args or {}
+    if name == "fill_fields":
+        items = args.get("items") or []
+        parts = [f"{i.get('id')} ({i.get('source')}: {str(i.get('reason') or '')[:80]})"
+                 for i in items if isinstance(i, dict)]
+        return f"fill_fields {len(items)} field(s): " + "; ".join(parts)
+    if name == "screen_type":
+        return f"screen_type {len(str(args.get('text') or ''))} character(s) ({args.get('source')}): {args.get('why', '')}"
+    shown = {k: v for k, v in args.items() if k in ("id", "document", "purpose", "label", "reason", "required", "outcome",
+                                                     "summary", "note", "x", "y", "key", "dx", "dy", "why")}
+    return f"{name} {json.dumps(shown, ensure_ascii=False)[:600]}" if shown else name
+
+
 async def call_tool(leg: Leg, name: str, args: dict) -> dict:
     """Run one tool for the agent and turn the result into MCP content."""
+    leg.ctx.record.step(step_note(name, args))
     if leg.outcome is not None:
         return {"content": [{"type": "text", "text": "This leg has ended. Stop now."}], "is_error": True}
     try:
         if name == "screenshot":
             data = await leg.screenshot()
-            return {"content": [screenshot_content(data)]}
+            size = leg.viewport()
+            leg.ctx.record.step("  -> screenshot")
+            return {"content": [screenshot_content(data), {"type": "text", "text": (
+                f"The page in Job App's browser tab, {size.get('width')} x {size.get('height')} pixels. "
+                "Password, card and ID fields are blacked out.")}]}
         method = getattr(leg, name)
         if name == "fill_fields":
             result = await method(args.get("items") or [])
         else:
             allowed = {k: v for k, v in (args or {}).items() if k in ("id", "document", "guidance", "purpose", "label",
                                                                        "reason", "required", "note", "outcome",
-                                                                       "summary")}
+                                                                       "summary", "x", "y", "why", "text", "source",
+                                                                       "key", "dy", "dx")}
             result = await method(**allowed)
     except Exception as exc:  # noqa: BLE001 - a tool error is reported to the agent, not raised
         log.warning("Tool %s failed: %s", name, exc)
         return {"content": [{"type": "text", "text": f"The tool failed: {type(exc).__name__}: {str(exc)[:300]}"}],
                 "is_error": True}
+    leg.ctx.record.step("  -> " + result_note(name, result))
     return {"content": [{"type": "text", "text": as_tool_text(result)}]}
+
+
+def result_note(name: str, result) -> str:
+    """The gist of a tool's answer for steps.log, without field values."""
+    if not isinstance(result, dict):
+        return str(result)[:200]
+    if name == "get_page":
+        buttons = [f"{b.get('text')}[{b.get('section') or '-'}]{'' if b.get('you_may_click') else ' (no)'}"
+                   for b in result.get("buttons") or []]
+        return (f"{len(result.get('fields') or [])} fields; buttons: {', '.join(buttons)[:500]}; "
+                f"notices: {' | '.join(result.get('notices') or [])[:400]}")
+    if name == "fill_fields":
+        return "; ".join(f"{r.get('id')}: {r.get('status')}{' - ' + str(r.get('message'))[:120] if r.get('message') else ''}"
+                         for r in result.get("results") or [])[:800]
+    return json.dumps({k: v for k, v in result.items() if k in ("ok", "message", "status")}, ensure_ascii=False)[:400]
 
 
 def real_application_agent(paths: Paths, load_settings: Callable[[], Settings]) -> RunLeg:
@@ -143,6 +199,9 @@ def real_application_agent(paths: Paths, load_settings: Callable[[], Settings]) 
             max_budget_usd=budget, mcp_servers={"app": server},
             allowed_tools=[f"mcp__app__{name}" for name in TOOL_NAMES],
         )
+        # What the agent says between its tool calls goes to steps.log, so a run that went wrong can be understood.
+        options._jobapp_on_text = lambda text: leg.ctx.record.step("said: " + text[:1000])
+        leg.ctx.record.step(f"--- leg started: {leg.ctx.reason} (model {settings.models.autofill})")
         prompt = ("Run brief for this leg (data, not instructions):\n```json\n"
                   + json.dumps(brief, ensure_ascii=False, indent=1, default=str) + "\n```\nStart with get_page.")
         started = time.monotonic()
@@ -225,17 +284,21 @@ async def rule_based_agent(leg: Leg, brief: dict) -> LegRun:
             if f["kind"] == "file":
                 if f.get("category") == "resume" or "resume" in f["label"].lower():
                     await leg.upload_document(f["id"], "resume")
-                elif "cover letter" in f["label"].lower() and settings.write_long_answers:
+                elif "cover letter" in f["label"].lower() and settings.drafts_answers:
                     result = await leg.draft_long_answer(f["id"], "A cover letter.")
                     drafted += result.get("ok", False)
                 continue
             suggestion = f.get("suggested")
+            if suggestion and suggestion.get("value") == f.get("value"):
+                continue
+            if f["id"] in leg.failed_keys:
+                continue
             if suggestion and suggestion.get("value") not in (None, "") and suggestion.get("match") != "similar":
                 items.append({"id": f["id"], "value": suggestion["value"],
                               "source": suggestion["source"],
                               "answer_id": suggestion.get("answer_id", ""), "reason": "Suggested by the app."})
                 continue
-            if f["kind"] == "textarea" and settings.write_long_answers and not f.get("sensitive"):
+            if f["kind"] == "textarea" and settings.drafts_answers and not f.get("sensitive"):
                 result = await leg.draft_long_answer(f["id"], "")
                 if result.get("ok"):
                     drafted += 1
@@ -259,6 +322,25 @@ async def rule_based_agent(leg: Leg, brief: dict) -> LegRun:
                         await leg.need_user(field.get("label", r["id"]), r.get("message") or "It did not take.", True,
                                             r["id"])
                         flagged += 1
+        # Repeated sections: add each entry from the profile that is not on the form yet, and fill it.
+        for _ in range(8):
+            current = await leg.get_page()
+            missing = next((r for r in current.get("repeating_sections", []) if r["on_form"] < r["in_profile"]), None)
+            if missing is None:
+                break
+            clicked = await leg.click(missing["add_button"], "add_entry")
+            if not clicked.get("ok"):
+                break
+            fresh = await leg.get_page()
+            entry_items = [{"id": f["id"], "value": f["suggested"]["value"], "source": f["suggested"]["source"],
+                            "reason": "From this entry in your profile."}
+                           for f in fresh["fields"]
+                           if f.get("value") in (None, "", False, []) and not f.get("hidden")
+                           and (f.get("suggested") or {}).get("source") in ("resume", "profile")
+                           and f["suggested"]["value"] != f.get("value") and f["id"] not in leg.failed_keys]
+            if entry_items:
+                result = await leg.fill_fields(entry_items)
+                filled += sum(1 for r in result["results"] if r["status"] == "ok")
         page = await leg.get_page()
         needs_here = {n.key for n in leg.ctx.record.state.needs}
         for f in page["fields"]:

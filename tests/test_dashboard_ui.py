@@ -104,17 +104,22 @@ def test_add_form_explains_problems(page):
 
 def test_settings_toggles_are_saved(page, running):
     page.click("#btn-settings")
-    pause, write = page.locator("#set-pause"), page.locator("#set-write")
-    assert not pause.is_checked() and write.is_checked()
+    pause = page.locator("#set-pause")
+    assert not pause.is_checked() and page.locator("#set-autonomy input[value=high]").is_checked()
     assert "Your own Claude account" in page.inner_text("#about")
     page.locator("label.switch-row", has=pause).click()
     page.wait_for_function("document.querySelector('#settings-saved').textContent === 'Saved.'")
     saved = json.loads(running.paths.settings.read_text(encoding="utf-8"))
     assert saved["pause_after_each_page"] is True and saved["write_long_answers"] is True
+    # The autonomy setting: three levels, one chosen.
+    page.locator("#set-autonomy label.choice-row", has=page.locator("input[value=close]")).click()
+    page.wait_for_function("document.querySelector('#settings-saved').textContent === 'Saved.'")
+    assert json.loads(running.paths.settings.read_text(encoding="utf-8"))["autonomy"] == "close"
     page.click("#dlg-settings [data-close]")
     page.reload()
     page.click("#btn-settings")
     assert page.locator("#set-pause").is_checked()
+    assert page.locator("#set-autonomy input[value=close]").is_checked()
 
 
 def test_page_updates_by_itself_when_the_tracker_changes(page, running):

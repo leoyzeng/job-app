@@ -74,9 +74,12 @@
     return rawText(label);
   }
 
-  function ariaLabel(el) {
+  // inside: false for dropdowns, whose aria-labelledby often names the chosen value inside the button
+  // ("State Pennsylvania"), which would change the label, and so the field's key, whenever the value changes.
+  function ariaLabel(el, inside = true) {
     const ids = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean);
-    const parts = ids.map((id) => byId(el, id)).filter((n) => n && n !== el).map(rawText).filter(Boolean);
+    const parts = ids.map((id) => byId(el, id)).filter((n) => n && n !== el && (inside || !el.contains(n)))
+      .map(rawText).filter(Boolean);
     if (parts.length) return clean(parts.join(" "));
     return clean(el.getAttribute("aria-label"));
   }
@@ -90,8 +93,8 @@
     return "";
   }
 
-  function rawLabel(el) {
-    const aria = ariaLabel(el);
+  function rawLabel(el, inside = true) {
+    const aria = ariaLabel(el, inside);
     if (aria) return aria;
     if (el.labels && el.labels.length) {
       const text = labelText(el.labels[0], el);
@@ -139,11 +142,18 @@
   }
 
   function split(raw) {
-    const required = MARKS.test(raw) || /[*✱]/.test(raw.slice(-4));
+    const trailing = /\s+required\s*$/i.test(raw);
+    if (trailing) raw = raw.replace(/\s+required\s*$/i, "");
+    const required = trailing || MARKS.test(raw) || /[*✱]/.test(raw.slice(-4));
     let label = raw.replace(/\(required\)/ig, "").replace(/[*✱]+/g, " ");
     label = clean(label.replace(/\(optional\)\s*$/i, ""));
     return { label, required };
   }
+
+  // The site's own header, navigation and account menus are not part of the application form.
+  const CHROME = "header, nav, [role=banner], [role=navigation], [data-automation-id=utilityMenuButton], " +
+                 "[data-automation-id^=navigationItem], [data-automation-id=header], [data-automation-id=globalHeader]";
+  const inChrome = (el) => Boolean(el.closest && el.closest(CHROME));
 
   // --- sections, errors --------------------------------------------------------------
 
@@ -228,6 +238,42 @@
     return [...list.querySelectorAll("[role=option]")].map((o) => clean(o.textContent)).filter(Boolean);
   }
 
+  // --- search lists (Workday's prompts and similar) ---------------------------------------------
+
+  const SEARCH_BOX = "[data-automation-id*=multiSelect i], [data-automation-id*=multiselect], " +
+                     "[data-automation-id=multiselectInputContainer], [data-automation-id*=selectinputContainer i]";
+  const SEARCH_ICON = "[data-automation-id*=promptIcon i], [data-automation-id*=promptSearchButton i]";
+  const PILL = "[data-automation-id=selectedItem], [data-automation-id*=selectedItem i], [data-automation-id*=promptSelectionLabel i]";
+
+  function searchHolder(el) {
+    // The smallest box around the input that holds no other text input.
+    let box = el;
+    for (let i = 0; i < 5 && box.parentElement; i++) {
+      const up = box.parentElement;
+      if (up.querySelectorAll("input[type=text], input:not([type])").length > 1) break;
+      box = up;
+    }
+    return box;
+  }
+
+  function isSearchList(el) {
+    const widget = (el.getAttribute("data-uxi-widget-type") || "").toLowerCase();
+    if (widget === "selectinput" || widget === "multiselect") return true;
+    if (el.closest(SEARCH_BOX)) return true;
+    if ((el.getAttribute("aria-autocomplete") || "") === "list" && el.getAttribute("role") !== "combobox") return true;
+    const box = searchHolder(el);
+    return Boolean(box !== el && box.querySelector(SEARCH_ICON));
+  }
+
+  function searchValue(el) {
+    // Each chosen value once: a pill often holds another element that matches too.
+    const box = searchHolder(el);
+    const pills = [...box.querySelectorAll(PILL)];
+    const outer = pills.filter((p) => !pills.some((o) => o !== p && o.contains(p)));
+    const texts = outer.map((p) => clean(p.getAttribute("data-automation-label") || p.textContent)).filter(Boolean);
+    return [...new Set(texts)];
+  }
+
   // --- the fields -----------------------------------------------------------------------------
 
   const TEXT_KINDS = { text: "text", email: "email", tel: "tel", url: "url", number: "number", search: "text",
@@ -271,7 +317,7 @@
   const elements = all("input, select, textarea, [role=combobox], [role=radio], [role=checkbox], [role=textbox][contenteditable=true], " +
                        "button[aria-haspopup=listbox], button[aria-pressed]");
   for (const el of elements) {
-    if (done.has(el) || el.closest("[role=listbox], [aria-hidden=true]")) continue;
+    if (done.has(el) || el.closest("[role=listbox], [aria-hidden=true]") || inChrome(el)) continue;
     const tag = el.tagName;
     const role = el.getAttribute("role");
     const type = (el.getAttribute("type") || (tag === "INPUT" ? "text" : "")).toLowerCase();
@@ -291,7 +337,19 @@
         (tag === "BUTTON" && el.getAttribute("aria-haspopup") === "listbox")) {
       done.add(el);
       if (!visible(el) && !visible(el.parentElement)) continue;
-      add("combobox", el, { rawLabel: rawLabel(el), options: comboOptions(el), value: comboValue(el), required: isRequired(el) });
+      // Some sites label a dropdown with its own value too ("Degree Masters", "State Select One"); without
+      // that tail the label, and so the field's key, stays the same whatever is chosen.
+      const value = comboValue(el);
+      let raw = rawLabel(el, false);
+      let marked = false;
+      const tail = (re) => { const before = raw; raw = raw.replace(re, "").trim(); return raw !== before; };
+      for (let i = 0; i < 3; i++) {
+        if (tail(/\s+required\s*$/i)) marked = true;
+        const v = typeof value === "string" ? value : "";
+        if (v && raw.length > v.length && raw.toLowerCase().endsWith(" " + v.toLowerCase())) raw = raw.slice(0, -v.length).trim();
+        tail(/\s+(select one|select|choose one|--)\s*$/i);
+      }
+      add("combobox", el, { rawLabel: raw, options: comboOptions(el), value, required: marked || isRequired(el) });
       continue;
     }
     if (tag === "INPUT") {
@@ -334,9 +392,20 @@
       }
       done.add(el);
       if (!visible(el)) continue;
+      if ((type === "text" || type === "search") && isSearchList(el)) {
+        add("search_select", el, { rawLabel: rawLabel(el), value: searchValue(el), required: isRequired(el) });
+        continue;
+      }
       const kind = TEXT_KINDS[type] || "text";
+      let label = rawLabel(el);
+      if (role === "spinbutton") {
+        // Date parts ("Month", "Year") take the name of their date too: "From Month", "To Year".
+        const wrap = el.closest("[role=group], [data-automation-id*=dateInputWrapper i], fieldset") || el.parentElement;
+        const outer = clean(ariaLabel(wrap) || groupRawLabel([wrap])).replace(/[*✱]+$/, "").trim();
+        if (outer && !label.toLowerCase().includes(outer.toLowerCase())) label = `${outer} ${label}`;
+      }
       // A password never leaves the page: only whether something was typed.
-      add(kind, el, { rawLabel: rawLabel(el), value: kind === "password" ? (el.value ? "(entered)" : "") : el.value,
+      add(kind, el, { rawLabel: label, value: kind === "password" ? (el.value ? "(entered)" : "") : el.value,
                       required: isRequired(el) });
       continue;
     }
@@ -372,6 +441,21 @@
     }
   }
 
+  // --- controls the engine cannot operate ----------------------------------------------------------
+
+  const others = [];
+  const UNKNOWN = "[role=slider], [role=switch], [role=spinbutton]:not(input), [role=searchbox]:not(input), " +
+                  "[role=textbox]:not(input):not(textarea):not([contenteditable=true]), " +
+                  "[contenteditable=true]:not([role]), canvas[aria-label], [role=img][aria-label*=sign i]";
+  for (const el of all(UNKNOWN)) {
+    if (el.hasAttribute(MARK) || el.closest(`[${MARK}]`) || inChrome(el) || el.closest("[aria-hidden=true]")) continue;
+    if (!visible(el)) continue;
+    others.push({ role: el.getAttribute("role") || el.tagName.toLowerCase(),
+                  text: split(rawLabel(el) || clean(el.textContent).slice(0, 80)).label.slice(0, 120),
+                  section: sectionOf(el), visible: true });
+    if (others.length >= 20) break;
+  }
+
   // --- buttons, steps, blockers -------------------------------------------------------------
 
   const buttons = [];
@@ -379,7 +463,9 @@
   const BUTTONISH = /apply|submit|next|continue|back|previous|save|review|send|finish|add/i;
   for (const el of all("button, input[type=submit], input[type=button], [role=button], a")) {
     if (el.hasAttribute(MARK) || el.hasAttribute("aria-pressed") || el.getAttribute("aria-haspopup") === "listbox") continue;
-    if (el.closest("[role=listbox], [role=option]") || !visible(el)) continue;
+    if (el.closest("[role=listbox], [role=option]") || !visible(el) || inChrome(el)) continue;
+    // The help text of a search list is not a button anyone means to press.
+    if (el.closest(SEARCH_BOX) || el.matches(SEARCH_ICON)) continue;
     const text = clean(el.tagName === "INPUT" ? el.value : (el.innerText || el.getAttribute("aria-label") || el.value));
     if (!text) continue;
     if (el.tagName === "A" && el.getAttribute("role") !== "button" && !BUTTONISH.test(text)) continue;
@@ -391,6 +477,7 @@
       disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
       automation_id: clean(el.getAttribute("data-automation-id")),
       href: el.tagName === "A" ? (el.href || "") : "", in_form: Boolean(el.closest("form")), frame: frameKey,
+      section: sectionOf(el),
     });
   }
 
@@ -405,7 +492,7 @@
     "iframe[src*=recaptcha], iframe[src*=hcaptcha], iframe[src*=turnstile], .g-recaptcha, .h-captcha, .cf-turnstile"));
 
   return {
-    url: location.href, title: document.title, frame: frameKey, fields, buttons,
+    url: location.href, title: document.title, frame: frameKey, fields, buttons, others,
     headings: headings.map((h) => clean(h.textContent)).filter(Boolean).slice(0, 40),
     progress, captcha,
   };

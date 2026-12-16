@@ -6,6 +6,8 @@
 * snapshot.json: the form as the agent left it, which Continue compares with;
 * latest.json: the form as the watcher last saw it, so typing survives a crash;
 * events.log: every action, one line each;
+* steps.log: what the application agent did and said, step by step, for finding out why a run went wrong
+  (tool calls with field ids and reasons, never the values typed);
 * drafts/: drafted cover letters and long answers.
 """
 
@@ -117,6 +119,17 @@ class ApplicationRecord:
                 handle.write(f"{now_iso()} {' '.join(str(text).split())[:600]}\n")
         except OSError as exc:
             log.warning("Could not write events.log: %s", exc)
+
+    def add_review_note(self, note: str) -> None:
+        if note not in self.state.review_notes:
+            self.state.review_notes.append(note)
+
+    def step(self, text: str) -> None:
+        try:
+            with (self.folder / "steps.log").open("a", encoding="utf-8") as handle:
+                handle.write(f"{now_iso()} {' '.join(str(text).split())[:1200]}\n")
+        except OSError as exc:
+            log.warning("Could not write steps.log: %s", exc)
 
     def events(self, last: int = 12) -> list[str]:
         try:

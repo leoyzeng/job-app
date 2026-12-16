@@ -393,7 +393,8 @@ def test_a_multi_step_form_up_to_but_never_past_review(env):
             notes["progress2"] = step2.progress
             results = await fill_by_label(page, {
                 "Are you legally authorized to work in the country in which this job is located?": "Yes",
-                "Month": "12", "Year": "2027", "Tell us about a project you are proud of.": "A rover.",
+                "Expected Graduation Date Month": "12", "Expected Graduation Date Year": "2027",
+                "Tell us about a project you are proud of.": "A rover.",
             }, [])
             notes["step2_results"] = {k: r.status for k, r in results.items()}
             await click(page, next(b.key for b in (await read_page(page)).buttons if b.role == "next"))
@@ -420,7 +421,8 @@ def test_a_multi_step_form_up_to_but_never_past_review(env):
     assert notes["step2"] == [
         ("Are you legally authorized to work in the country in which this job is located?", "combobox"),
         ("Will you now or in the future require sponsorship for employment visa status?", "combobox"),
-        ("Month", "text"), ("Year", "text"), ("Tell us about a project you are proud of.", "textarea")]
+        ("Expected Graduation Date Month", "text"), ("Expected Graduation Date Year", "text"),
+        ("Tell us about a project you are proud of.", "textarea")]
     assert set(notes["step2_results"].values()) == {"ok"}
     assert notes["errors2"] == {"Will you now or in the future require sponsorship for employment visa status?":
                                 "The field is required and must have a value."}

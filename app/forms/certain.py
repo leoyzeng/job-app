@@ -8,6 +8,7 @@ you. A field the site has already filled is left as it is.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,6 +16,14 @@ from pydantic import BaseModel
 
 from ..profile.models import Facts
 from .model import Reading
+
+
+# Name fields under these headings (or with these words) are not your legal name: a preferred name, a
+# nickname, a former name. Your profile has only your name, so these are for the agent or for you.
+OTHER_NAME = re.compile(r"\b(preferred|nick ?name|alias|other names?|previous|former|maiden|known as|chosen)\b", re.I)
+NAME_CATEGORIES = {"first_name", "last_name", "full_name"}
+# A numbered entry ("Work Experience 1", "Websites 2"): its fields belong to that entry, not to your contact details.
+ENTRY_SECTION = re.compile(r"\S\s+\d{1,2}$")
 
 
 class Planned(BaseModel):
@@ -60,7 +69,9 @@ def certain_values(reading: Reading, facts: Facts, resume: Optional[Path]) -> tu
                 planned.append(Planned(key=field.key, label=field.label, value=str(resume), source="resume",
                                        what="resume file"))
             continue
-        if category not in by_category:
+        if category not in by_category or ENTRY_SECTION.search(field.section or ""):
+            continue
+        if category in NAME_CATEGORIES and (OTHER_NAME.search(field.section or "") or OTHER_NAME.search(field.label)):
             continue
         value, what = by_category[category]
         if not value:
